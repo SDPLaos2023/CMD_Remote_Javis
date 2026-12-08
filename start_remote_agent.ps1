@@ -1,10 +1,6 @@
 param (
     [string]$GatewayUrl = "",
     [string]$DeviceName = "",
-    [string]$Mode = "temp",
-    [switch]$AsService,
-    [switch]$InstallService,
-    [switch]$UninstallService,
     [switch]$ConfigureDbProfile,
     [string]$DbProfileName = "",
     [string]$DbConnectionString = "",
@@ -554,13 +550,12 @@ function Test-JavisIdleTimeoutExpired {
     Returns $true when a temporary-mode agent has exceeded its inactivity budget with no active tunnels.
     #>
     param(
-        [bool]$IsFixedService,
         [double]$IdleTimeoutMinutes,
         [DateTime]$LastActivityUtc,
         [int]$ActiveTunnelCount = 0,
         [DateTime]$NowUtc = [DateTime]::UtcNow
     )
-    if ($IsFixedService -or $IdleTimeoutMinutes -le 0) { return $false }
+    if ($IdleTimeoutMinutes -le 0) { return $false }
     if ($ActiveTunnelCount -gt 0) { return $false }
     return (($NowUtc - $LastActivityUtc).TotalMinutes -ge $IdleTimeoutMinutes)
 }
@@ -1321,33 +1316,11 @@ function Ensure-CloudflaredBinary {
 }
 # __END_JAVIS_LIB__
 
-if ($InstallService.IsPresent) {
-    $installScript = if ($PSScriptRoot) { Join-Path $PSScriptRoot "install_service.ps1" } else { "" }
-    if ($installScript -and (Test-Path $installScript)) {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $installScript -GatewayUrl $GatewayUrl -DeviceName $DeviceName
-        return
-    }
-    throw "install_service.ps1 not found locally."
-}
-
-if ($UninstallService.IsPresent) {
-    $uninstallScript = if ($PSScriptRoot) { Join-Path $PSScriptRoot "uninstall_service.ps1" } else { "" }
-    if ($uninstallScript -and (Test-Path $uninstallScript)) {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $uninstallScript
-        return
-    }
-    throw "uninstall_service.ps1 not found locally."
-}
-
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$isFixedService = ($Mode -eq "fix" -or $AsService.IsPresent)
-if (-not $isFixedService) {
-    $null = Disable-JavisConsoleQuickEdit
-}
+$null = Disable-JavisConsoleQuickEdit
 
 function Update-JavisConsoleTitle {
     param([string]$State = "ONLINE")
-    if ($isFixedService) { return }
     try {
         $hbStr = if ($script:LastHeartbeatUtc -and $script:LastHeartbeatUtc -gt [DateTime]::MinValue) { $script:LastHeartbeatUtc.ToLocalTime().ToString("HH:mm:ss") } else { "--:--:--" }
         $idleMin = if ($script:LastActivityUtc) { [int][Math]::Floor(([DateTime]::UtcNow - $script:LastActivityUtc).TotalMinutes) } else { 0 }
@@ -1355,44 +1328,27 @@ function Update-JavisConsoleTitle {
         [Console]::Title = "BB_JAVIS [PIN: $($script:DeviceId) | $State | HB: $hbStr$idleInfo]"
     } catch {}
 }
-$serviceConfigDir = Join-Path $env:ProgramData "BB_Javis"
-$serviceConfigFile = Join-Path $serviceConfigDir "service_config.json"
-$deviceKeyFile = Join-Path $serviceConfigDir "device_key.dpapi"
-$dbProfilesFile = Join-Path $serviceConfigDir "db_profiles.dpapi"
-$auditDir = Join-Path $serviceConfigDir "audit"
-$binDir = Join-Path $serviceConfigDir "bin"
-$pairingBannerFile = Join-Path $serviceConfigDir "pairing.txt"
-$serviceErrorLog = Join-Path $serviceConfigDir "service_error.log"
+$javisDataDir = Join-Path $env:ProgramData "BB_Javis"
+$dbProfilesFile = Join-Path $javisDataDir "db_profiles.dpapi"
 
 trap {
-    if ($isFixedService -and $serviceConfigDir) {
-        try {
-            if (-not (Test-Path $serviceConfigDir)) { $null = New-Item -ItemType Directory -Path $serviceConfigDir -Force }
-            $msg = "[" + [DateTime]::UtcNow.ToString("o") + "] " + $_.Exception.ToString() + "`r`n"
-            [System.IO.File]::AppendAllText($serviceErrorLog, $msg, $utf8NoBom)
-        } catch {}
-    }
-    break
+    if ($script:isExiting) { break }
+    try {
+        Write-Host "[WARN] Caught error: $($_.Exception.Message)" -ForegroundColor Yellow
+    } catch {}
+    continue
 }
 
 function Resolve-JavisGatewayUrl {
     param([string]$ArgUrl)
     if (-not [string]::IsNullOrWhiteSpace($ArgUrl)) { return $ArgUrl.Trim().TrimEnd('/') + "/" }
     if (-not [string]::IsNullOrWhiteSpace($env:BB_JAVIS_GATEWAY_URL)) { return $env:BB_JAVIS_GATEWAY_URL.Trim().TrimEnd('/') + "/" }
-    if (Test-Path $serviceConfigFile) {
-        try {
-            $cfg = Get-Content $serviceConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($cfg -and -not [string]::IsNullOrWhiteSpace($cfg.gatewayUrl)) {
-                return $cfg.gatewayUrl.ToString().Trim().TrimEnd('/') + "/"
-            }
-        } catch {}
-    }
     return "https://bb-javis-gateway.apisit-yimboa.workers.dev/"
 }
 
 function Save-JavisDbProfile {
     param([string]$Name, [string]$ConnStr)
-    if (-not (Test-Path $serviceConfigDir)) { $null = New-Item -ItemType Directory -Path $serviceConfigDir -Force }
+    if (-not (Test-Path $javisDataDir)) { $null = New-Item -ItemType Directory -Path $javisDataDir -Force }
     $map = @{}
     if (Test-Path $dbProfilesFile) {
         try {
@@ -1511,7 +1467,7 @@ function Invoke-GatewayHttp {
     }
 }
 
-# Resolve or create Device Identity + RSA-2048 keypair
+# Create ephemeral Device Identity + RSA-2048 keypair in memory (Temp Mode)
 $script:DeviceId = ""
 $script:DeviceToken = ""
 $script:TenantId = ""
@@ -1520,79 +1476,26 @@ $script:DeviceCustomName = if (-not [string]::IsNullOrWhiteSpace($DeviceName)) {
 $script:DevicePrivXml = ""
 $script:DevicePubXml = ""
 
-if ($isFixedService) {
-    if (-not (Test-Path $serviceConfigDir)) { $null = New-Item -ItemType Directory -Path $serviceConfigDir -Force }
-    if (Test-Path $serviceConfigFile) {
-        try {
-            $saved = Get-Content $serviceConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($saved) {
-                if ($saved.device_id) { $script:DeviceId = $saved.device_id.ToString() }
-                if ($saved.custom_name -and [string]::IsNullOrWhiteSpace($DeviceName)) { $script:DeviceCustomName = $saved.custom_name.ToString() }
-                if ($saved.tenant) { $script:TenantId = $saved.tenant.ToString() }
-                if ($saved.device_token_dpapi) {
-                    $script:DeviceToken = Unprotect-JavisLocalSecret -ProtectedBase64 $saved.device_token_dpapi -Scope "LocalMachine"
-                }
-                if ($saved.paired_admins) {
-                    foreach ($p in $saved.paired_admins.PSObject.Properties) {
-                        $script:PairedAdmins[$p.Name] = $p.Value.ToString()
-                    }
-                }
-            }
-        } catch {}
-    }
-    if (Test-Path $deviceKeyFile) {
-        try {
-            $encPair = [System.IO.File]::ReadAllText($deviceKeyFile, $utf8NoBom)
-            $pairJson = Unprotect-JavisLocalSecret -ProtectedBase64 $encPair -Scope "LocalMachine" | ConvertFrom-Json
-            $script:DevicePrivXml = $pairJson.PrivateXml
-            $script:DevicePubXml = $pairJson.PublicXml
-        } catch {}
-    }
-}
-
 function New-Javis4DigitPin {
     $rb = New-JavisRandomBytes -Length 2
     $val = ([uint16]$rb[0] -shl 8) -bor [uint16]$rb[1]
     return (1000 + ($val % 9000)).ToString()
 }
 
-if ([string]::IsNullOrWhiteSpace($script:DeviceId)) {
-    $script:DeviceId = New-Javis4DigitPin
-}
-if ([string]::IsNullOrWhiteSpace($script:DevicePrivXml)) {
-    $kp = New-JavisRsaKeyPair
-    $script:DevicePrivXml = $kp.PrivateXml
-    $script:DevicePubXml = $kp.PublicXml
-    if ($isFixedService) {
-        $encPair = Protect-JavisLocalSecret -PlainText ($kp | ConvertTo-Json -Compress) -Scope "LocalMachine"
-        [System.IO.File]::WriteAllText($deviceKeyFile, $encPair, $utf8NoBom)
-    }
-}
-
-function Save-ServicePairingState {
-    if (-not $isFixedService) { return }
-    $encTok = if ($script:DeviceToken) { Protect-JavisLocalSecret -PlainText $script:DeviceToken -Scope "LocalMachine" } else { "" }
-    $cfgObj = @{
-        device_id          = $script:DeviceId
-        hostname           = $env:COMPUTERNAME
-        custom_name        = $script:DeviceCustomName
-        mode               = "fix"
-        gatewayUrl         = $BaseUrl
-        tenant             = $script:TenantId
-        device_token_dpapi = $encTok
-        paired_admins      = $script:PairedAdmins
-        updated_at         = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-    } | ConvertTo-Json -Depth 5
-    [System.IO.File]::WriteAllText($serviceConfigFile, $cfgObj, $utf8NoBom)
-}
+$script:DeviceId = New-Javis4DigitPin
+$kp = New-JavisRsaKeyPair
+$script:DevicePrivXml = $kp.PrivateXml
+$script:DevicePubXml = $kp.PublicXml
 
 $script:LastActivityUtc = [DateTime]::UtcNow
 
 function Invoke-DevicePairing {
-    while ($true) {
+    $backoffSec = 3
+    while (-not $script:isExiting) {
         $code = ""
         $pairSecret = ""
         for ($attempt = 0; $attempt -lt 10; $attempt++) {
+            if ($script:isExiting) { return }
             Invoke-IdleTimeoutShutdownIfExpired
             if ($attempt -gt 0 -or $script:DeviceId -notmatch "^\d{4}$") {
                 $script:DeviceId = New-Javis4DigitPin
@@ -1606,28 +1509,43 @@ function Invoke-DevicePairing {
                 device_pub_key = $script:DevicePubXml
             } | ConvertTo-Json -Compress
 
-            $respRaw = Invoke-GatewayHttp -Uri ($BaseUrl + "pairing/request") -Method "POST" -Body $reqBody -TimeoutSec 15 -Key ""
-            $respObj = $respRaw | ConvertFrom-Json -ErrorAction SilentlyContinue
+            $respRaw = $null
+            $respObj = $null
+            try {
+                $respRaw = Invoke-GatewayHttp -Uri ($BaseUrl + "pairing/request") -Method "POST" -Body $reqBody -TimeoutSec 15 -Key ""
+                $respObj = $respRaw | ConvertFrom-Json -ErrorAction SilentlyContinue
+            } catch {
+                Write-Host "[PAIRING] Network error requesting PIN ($($_.Exception.Message)). Retrying in ${backoffSec}s..." -ForegroundColor Yellow
+                Update-JavisConsoleTitle -State "RETRY-PAIR"
+                Start-Sleep -Seconds $backoffSec
+                $backoffSec = [Math]::Min(15, $backoffSec + 2)
+                continue
+            }
+
             if ($respObj -and $respObj.error -eq "Conflict") {
                 $script:DeviceId = New-Javis4DigitPin
                 continue
             }
             if ($respObj -and $respObj.pairing_secret) {
                 $pairSecret = $respObj.pairing_secret
+                $backoffSec = 3
                 break
             }
-            throw "Failed to create pairing request: $respRaw"
+            Write-Host "[PAIRING] Unexpected gateway response. Retrying in ${backoffSec}s..." -ForegroundColor Yellow
+            Update-JavisConsoleTitle -State "RETRY-PAIR"
+            Start-Sleep -Seconds $backoffSec
+            $backoffSec = [Math]::Min(15, $backoffSec + 2)
         }
         if (-not $pairSecret) {
-            throw "Unable to reserve a unique 4-digit pairing PIN after 10 attempts."
+            Write-Host "[PAIRING] Could not reserve PIN yet. Retrying in ${backoffSec}s..." -ForegroundColor Yellow
+            Update-JavisConsoleTitle -State "RETRY-PAIR"
+            Start-Sleep -Seconds $backoffSec
+            $backoffSec = [Math]::Min(15, $backoffSec + 2)
+            continue
         }
 
         $copiedPin = $false
-        if ($isFixedService) {
-            [System.IO.File]::WriteAllText($pairingBannerFile, "PAIRING_PIN=$code`r`nDEVICE_ID=$($script:DeviceId)`r`nCREATED_UTC=$([DateTime]::UtcNow.ToString('o'))", $utf8NoBom)
-        } else {
-            try { Set-Clipboard -Value $code; $copiedPin = $true } catch {}
-        }
+        try { Set-Clipboard -Value $code; $copiedPin = $true } catch {}
 
         Write-Host "======================================================================" -ForegroundColor DarkCyan
         Write-Host "             BB_JAVIS ZERO-TRUST DEVICE PAIRING REQUIRED              " -ForegroundColor Yellow
@@ -1637,14 +1555,14 @@ function Invoke-DevicePairing {
         if ($copiedPin) { Write-Host "  (Copied to clipboard - just press Ctrl+V)" -ForegroundColor DarkGray } else { Write-Host "" }
         Write-Host "  -> Machine Name : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor White
         Write-Host "  -> Run on Dev   : send_remote_command.bat -Pair $code" -ForegroundColor Yellow
-        if (-not $isFixedService -and $IdleTimeoutMinutes -gt 0) {
+        if ($IdleTimeoutMinutes -gt 0) {
             Write-Host "  -> Auto-Close   : Idle timeout $IdleTimeoutMinutes min (temp mode)" -ForegroundColor Gray
         }
         Write-Host "======================================================================" -ForegroundColor DarkCyan
         Update-JavisConsoleTitle -State "WAIT-PAIR"
 
         $expiredPin = $false
-        while ($true) {
+        while (-not $script:isExiting) {
             Start-Sleep -Seconds 2
             Invoke-IdleTimeoutShutdownIfExpired
             Update-JavisConsoleTitle -State "WAIT-PAIR"
@@ -1656,8 +1574,6 @@ function Invoke-DevicePairing {
                     $script:DeviceToken = $statusObj.device_token.ToString()
                     $script:TenantId = $statusObj.tenant.ToString()
                     $script:PairedAdmins[$statusObj.admin_id.ToString()] = $statusObj.admin_pub_key.ToString()
-                    Save-ServicePairingState
-                    if (Test-Path $pairingBannerFile) { Remove-Item $pairingBannerFile -Force -ErrorAction SilentlyContinue }
                     $script:LastActivityUtc = [DateTime]::UtcNow
                     Write-Host "[PAIRED] Paired with admin '$($statusObj.admin_id)' -> Remote PIN: [ $($script:DeviceId) ] (Tenant: $($script:TenantId))." -ForegroundColor Green
                     return
@@ -1692,22 +1608,30 @@ $script:restartRequested = $false
 
 function Update-DeviceHeartbeat {
     param([string]$Status = "online")
-    try {
-        $devUrl = $BaseUrl + "devices/$($script:DeviceId).json"
-        $devData = @{
-            device_id      = $script:DeviceId
-            hostname       = $env:COMPUTERNAME
-            custom_name    = $script:DeviceCustomName
-            local_ip       = $script:DeviceLocalIp
-            device_pub_key = $script:DevicePubXml
-            service_mode   = $isFixedService
-            status         = $Status
-            last_heartbeat = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-            tenant         = $script:TenantId
-        } | ConvertTo-Json -Compress
-        $null = Invoke-GatewayHttp -Uri $devUrl -Method "PUT" -Body $devData -TimeoutSec 5
-        $script:LastHeartbeatUtc = [DateTime]::UtcNow
-    } catch {}
+    $devUrl = $BaseUrl + "devices/$($script:DeviceId).json"
+    for ($hbTry = 1; $hbTry -le 3; $hbTry++) {
+        if ($script:isExiting -and $Status -eq "online") { return }
+        try {
+            $devData = @{
+                device_id      = $script:DeviceId
+                hostname       = $env:COMPUTERNAME
+                custom_name    = $script:DeviceCustomName
+                local_ip       = $script:DeviceLocalIp
+                device_pub_key = $script:DevicePubXml
+                service_mode   = $false
+                status         = $Status
+                last_heartbeat = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                tenant         = $script:TenantId
+            } | ConvertTo-Json -Compress
+            $null = Invoke-GatewayHttp -Uri $devUrl -Method "PUT" -Body $devData -TimeoutSec 10
+            $script:LastHeartbeatUtc = [DateTime]::UtcNow
+            return
+        } catch {
+            if ($hbTry -lt 3) {
+                Start-Sleep -Milliseconds 1500
+            }
+        }
+    }
 }
 
 function Close-JavisTunnelById {
@@ -1747,12 +1671,8 @@ $cleanExitAction = {
         Close-JavisTunnelById -TunnelId $tid
     }
     if (-not [string]::IsNullOrWhiteSpace($script:DeviceToken)) {
-        if ($isFixedService) {
-            try { Update-DeviceHeartbeat -Status "offline" } catch {}
-        } else {
-            try { $null = Invoke-GatewayHttp -Uri ($BaseUrl + "jobs/$($script:DeviceId).json") -Method "DELETE" -TimeoutSec 5 } catch {}
-            try { $null = Invoke-GatewayHttp -Uri ($BaseUrl + "devices/$($script:DeviceId).json") -Method "DELETE" -TimeoutSec 5 } catch {}
-        }
+        try { $null = Invoke-GatewayHttp -Uri ($BaseUrl + "jobs/$($script:DeviceId).json") -Method "DELETE" -TimeoutSec 5 } catch {}
+        try { $null = Invoke-GatewayHttp -Uri ($BaseUrl + "devices/$($script:DeviceId).json") -Method "DELETE" -TimeoutSec 5 } catch {}
     }
 }
 
@@ -1762,7 +1682,7 @@ function Invoke-IdleTimeoutShutdownIfExpired {
         $script:LastActivityUtc = [DateTime]::UtcNow
         return
     }
-    if (Test-JavisIdleTimeoutExpired -IsFixedService $isFixedService -IdleTimeoutMinutes $IdleTimeoutMinutes -LastActivityUtc $script:LastActivityUtc -ActiveTunnelCount 0) {
+    if (Test-JavisIdleTimeoutExpired -IdleTimeoutMinutes $IdleTimeoutMinutes -LastActivityUtc $script:LastActivityUtc -ActiveTunnelCount 0) {
         Write-Host "[IDLE-EXIT] No command or activity for $IdleTimeoutMinutes min in temp mode. Closing PowerShell..." -ForegroundColor Yellow
         & $cleanExitAction
         [Environment]::Exit(0)
@@ -1774,8 +1694,13 @@ try {
     [Console]::add_CancelKeyPress([ConsoleCancelEventHandler]{ param($s, $e) & $cleanExitAction })
 } catch {}
 
-if ([string]::IsNullOrWhiteSpace($script:DeviceToken) -or $script:PairedAdmins.Count -eq 0) {
-    Invoke-DevicePairing
+while (-not $script:isExiting -and ([string]::IsNullOrWhiteSpace($script:DeviceToken) -or $script:PairedAdmins.Count -eq 0)) {
+    try {
+        Invoke-DevicePairing
+    } catch {
+        Write-Host "[PAIRING] Unexpected error during pairing ($($_.Exception.Message)). Retrying in 5s..." -ForegroundColor Yellow
+        Start-Sleep -Seconds 5
+    }
 }
 
 function Send-EncryptedJobResult {
@@ -1794,7 +1719,21 @@ function Send-EncryptedJobResult {
         completed_at    = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         result_envelope = $resEnv
     } | ConvertTo-Json -Depth 6 -Compress
-    $null = Invoke-GatewayHttp -Uri ($BaseUrl + "jobs/$($script:DeviceId)/$JobId.json") -Method "PATCH" -Body $patch -TimeoutSec 15
+
+    $lastErr = $null
+    for ($sendTry = 1; $sendTry -le 3; $sendTry++) {
+        try {
+            $null = Invoke-GatewayHttp -Uri ($BaseUrl + "jobs/$($script:DeviceId)/$JobId.json") -Method "PATCH" -Body $patch -TimeoutSec 15
+            return
+        } catch {
+            $lastErr = $_
+            if ($sendTry -lt 3) {
+                Write-Host "[WARN] Result upload failed for job $JobId (attempt $sendTry/3). Retrying in 2s..." -ForegroundColor Yellow
+                Start-Sleep -Seconds 2
+            }
+        }
+    }
+    Write-Host "[WARN] Failed to upload result for job $JobId after 3 attempts: $($lastErr.Exception.Message)" -ForegroundColor Red
 }
 
 function Execute-SqlQueryMode {
@@ -1869,7 +1808,7 @@ function Start-JavisOnDemandTunnel {
     $ttlMin = if ($Payload.ttl_min) { [Math]::Min(120, [Math]::Max(1, [int]$Payload.ttl_min)) } else { 30 }
     $ttlSec = $ttlMin * 60
 
-    $tBinDir = if ($isFixedService) { $binDir } else { Join-Path $env:TEMP "bb_javis_bin" }
+    $tBinDir = Join-Path $env:TEMP "bb_javis_bin"
     $tunnelExe = Ensure-JavisTunnelExe -BinDir $tBinDir
     $cfExe = Ensure-CloudflaredBinary -BinDir $tBinDir
 
@@ -2050,7 +1989,6 @@ function Execute-RemoteJob {
         }
         elseif ($mode -eq "SetAlias") {
             $script:DeviceCustomName = $payload.command.ToString().Trim()
-            Save-ServicePairingState
             Update-DeviceHeartbeat -Status "online"
             $resData.stdout = "Alias updated to '$($script:DeviceCustomName)'."
         }
@@ -2098,7 +2036,7 @@ function Execute-RemoteJob {
         $resData.stderr = $_.Exception.Message
     }
 
-    $localAuditRoot = if ($isFixedService) { $auditDir } else { Join-Path $env:TEMP "bb_javis_audit" }
+    $localAuditRoot = Join-Path $env:TEMP "bb_javis_audit"
     try {
         $null = Add-JavisAuditEntry -AuditDir $localAuditRoot -JobId $JobId -AdminId $adminId -Mode $mode -DbProfile $dbProfile -CommandText $cmdTextForAudit -ExitCode $exitCode -RowsAffected $rowsAffected
     } catch {}
@@ -2129,7 +2067,7 @@ Write-Host "  -> Remote PIN : [ $($script:DeviceId) ]" -ForegroundColor Green
 Write-Host "  -> Host Alias : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor Cyan
 Write-Host "  -> Tenant     : $($script:TenantId)" -ForegroundColor White
 Write-Host "  -> Gateway    : $BaseUrl" -ForegroundColor Gray
-if (-not $isFixedService -and $IdleTimeoutMinutes -gt 0) {
+if ($IdleTimeoutMinutes -gt 0) {
     Write-Host "  -> Auto-Close : Idle timeout $IdleTimeoutMinutes min (temp mode)" -ForegroundColor Gray
 }
 Write-Host "======================================================================" -ForegroundColor DarkCyan
@@ -2167,11 +2105,15 @@ try {
         }
 
         $sseWasStale = $false
+        $request = $null
+        $response = $null
+        $stream = $null
+        $reader = $null
         try {
-            $sseTimeoutMs = 35000
-            if (-not $isFixedService -and $IdleTimeoutMinutes -gt 0 -and $script:ActiveTunnels.Count -eq 0) {
+            $sseTimeoutMs = 65000
+            if ($IdleTimeoutMinutes -gt 0 -and $script:ActiveTunnels.Count -eq 0) {
                 $remMs = [int][Math]::Ceiling((($script:LastActivityUtc.AddMinutes($IdleTimeoutMinutes)) - [DateTime]::UtcNow).TotalMilliseconds)
-                if ($remMs -lt 35000) {
+                if ($remMs -lt 65000) {
                     $sseTimeoutMs = [Math]::Max(1000, $remMs)
                 }
             }
@@ -2188,7 +2130,7 @@ try {
             $reader = New-Object System.IO.StreamReader($stream, $utf8NoBom)
             $dataBuffer = [System.Text.StringBuilder]::new()
             $lastSseRxUtc = [DateTime]::UtcNow
-            $sseStaleSec = 45
+            $sseStaleSec = 75
 
             while (-not $script:isExiting) {
                 Close-ExpiredTunnels
@@ -2250,9 +2192,16 @@ try {
                                 }
                             }
                             if ($targetJobId -and $targetJobId -ne $script:lastProcessedJob) {
-                                try { $reader.Close(); $stream.Close(); $response.Close(); $request.Abort() } catch {}
-                                Execute-RemoteJob -JobId $targetJobId -JobDetails $targetJobDetails
-                                $script:lastProcessedJob = $targetJobId
+                                if ($reader) { try { $reader.Dispose() } catch {}; $reader = $null }
+                                if ($stream) { try { $stream.Dispose() } catch {}; $stream = $null }
+                                if ($response) { try { $response.Close(); $response.Dispose() } catch {}; $response = $null }
+                                if ($request) { try { $request.Abort() } catch {}; $request = $null }
+                                try {
+                                    Execute-RemoteJob -JobId $targetJobId -JobDetails $targetJobDetails
+                                    $script:lastProcessedJob = $targetJobId
+                                } catch {
+                                    Write-Host "[WARN] Job $targetJobId error: $($_.Exception.Message)" -ForegroundColor Yellow
+                                }
                                 Update-DeviceHeartbeat -Status "online"
                                 Update-JavisConsoleTitle -State "ONLINE"
                                 break
@@ -2261,7 +2210,6 @@ try {
                     }
                 }
             }
-            try { $reader.Close(); $stream.Close(); $response.Close(); $request.Abort() } catch {}
             if ($sseWasStale -and -not $script:isExiting) {
                 Invoke-PollPendingJobsOnce
             }
@@ -2274,6 +2222,11 @@ try {
             Update-JavisConsoleTitle -State "RECONNECT"
             Invoke-PollPendingJobsOnce
             Start-Sleep -Seconds $PollIntervalSec
+        } finally {
+            if ($reader) { try { $reader.Dispose() } catch {} }
+            if ($stream) { try { $stream.Dispose() } catch {} }
+            if ($response) { try { $response.Close(); $response.Dispose() } catch {} }
+            if ($request) { try { $request.Abort() } catch {} }
         }
     }
 } finally {

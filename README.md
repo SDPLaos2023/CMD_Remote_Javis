@@ -65,9 +65,9 @@ send_remote_command.bat -Mode Revoke -RevokeRole "adm" -RevokeId "oldadmin"
 
 ---
 
-## 💻 How to Run on Target Machines (Dual-Mode Agent)
+## 💻 How to Run on Target Machines (Temporary / On-Demand Agent)
 
-### 1️⃣ Mode 1: Temporary / On-Demand Session (`da.gd/bbj`)
+### Temporary / On-Demand Session (`da.gd/bbj`)
 > Ideal for ad-hoc troubleshooting. Generates a random 4-digit PIN in memory, purges cloud session on exit, and **auto-closes PowerShell after 5 hours of inactivity** (`-IdleTimeoutMinutes 300`, paused while an active Tunnel is open).
 
 Open **PowerShell (Run as Administrator)** on the target machine:
@@ -76,26 +76,10 @@ Open **PowerShell (Run as Administrator)** on the target machine:
 ```
 *(Or double-click `start_remote_agent.bat`)*
 
-### 2️⃣ Mode 2: Persistent Windows Service 24/7 (`da.gd/bbj-fix`)
-> Ideal for production servers or POS machines. Registers native Windows Service `BB_JAVIS_Remote` under `SYSTEM`.
-
-Open **PowerShell (Run as Administrator)** on the target machine:
-```powershell
-[Net.ServicePointManager]::SecurityProtocol = 3072; irm da.gd/bbj-fix | iex
-```
-*(Or run `install_service.bat` as Administrator)*
-- Waits up to 30 seconds for `C:\ProgramData\BB_Javis\pairing.txt` and prints the **4-digit Remote PIN** right in the installer window (waits up to 120s for Dev `-Pair <PIN>` confirmation; you may close anytime and the service remains active).
-- Logs any startup exceptions to `C:\ProgramData\BB_Javis\service_error.log`.
 - Configure saved DPAPI DB Profiles on the target server via:
   ```powershell
   powershell -File start_remote_agent.ps1 -ConfigureDbProfile -DbProfileName "Default" -DbConnectionString "Server=.\SQLEXPRESS;Database=MyDb;Integrated Security=True;"
   ```
-
-### 🗑️ Uninstall Service (`da.gd/bbj-unfix`)
-```powershell
-[Net.ServicePointManager]::SecurityProtocol = 3072; irm da.gd/bbj-unfix | iex
-```
-*(Or run `uninstall_service.bat`)*
 
 ---
 
