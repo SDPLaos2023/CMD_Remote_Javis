@@ -1321,6 +1321,10 @@ $null = Disable-JavisConsoleQuickEdit
 
 function Update-JavisConsoleTitle {
     param([string]$State = "ONLINE")
+    if ($script:TrayState) {
+        $script:TrayState.DeviceId = $script:DeviceId
+        if ($script:TrayState.ExitRequested) { $script:isExiting = $true }
+    }
     try {
         $hbStr = if ($script:LastHeartbeatUtc -and $script:LastHeartbeatUtc -gt [DateTime]::MinValue) { $script:LastHeartbeatUtc.ToLocalTime().ToString("HH:mm:ss") } else { "--:--:--" }
         $idleMin = if ($script:LastActivityUtc) { [int][Math]::Floor(([DateTime]::UtcNow - $script:LastActivityUtc).TotalMinutes) } else { 0 }
@@ -1664,9 +1668,196 @@ function Close-ExpiredTunnels {
     }
 }
 
+$script:TrayState = [hashtable]::Synchronized(@{
+    DeviceId      = $script:DeviceId
+    StopRequested = $false
+    ExitRequested = $false
+    Runspace      = $null
+    PowerShell    = $null
+    AsyncResult   = $null
+})
+
+function Start-JavisTrayController {
+    try {
+        if (-not [Environment]::UserInteractive) { return }
+        if (-not ("BBJavisWin32" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class BBJavisWin32 {
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+"@ -ErrorAction Stop
+        }
+        $hwnd = [BBJavisWin32]::GetConsoleWindow()
+        if ($hwnd -eq [IntPtr]::Zero) { return }
+
+        $script:TrayState.DeviceId = $script:DeviceId
+        $script:TrayState.StopRequested = $false
+        $script:TrayState.ExitRequested = $false
+
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.ApartmentState = "STA"
+        $rs.ThreadOptions = "ReuseThread"
+        $rs.Open()
+
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        $null = $ps.AddScript({
+            param($State, [IntPtr]$Hwnd, [int]$ParentPid)
+            try {
+                Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+                Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+            } catch {
+                return
+            }
+
+            $notifyIcon = $null
+            $menu = $null
+            $timer = $null
+            $appIcon = $null
+            $ownsIcon = $false
+            try {
+                try {
+                    $procPath = (Get-Process -Id $ParentPid -ErrorAction Stop).MainModule.FileName
+                    if ($procPath -and (Test-Path $procPath)) {
+                        $appIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($procPath)
+                        $ownsIcon = $true
+                    }
+                } catch {}
+                if (-not $appIcon) {
+                    $appIcon = [System.Drawing.SystemIcons]::Application
+                }
+
+                $pin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "----" }
+                $script:lastPin = $pin
+                $script:isHidden = $false
+
+                $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
+                $notifyIcon.Icon = $appIcon
+                $notifyIcon.Text = "BB_JAVIS Remote [PIN: $pin]"
+                $notifyIcon.Visible = $false
+
+                $menu = New-Object System.Windows.Forms.ContextMenuStrip
+                $miShow = $menu.Items.Add("Show Window")
+                $miCopyPin = $menu.Items.Add("Copy PIN ($pin)")
+                $null = $menu.Items.Add("-")
+                $miExit = $menu.Items.Add("Exit")
+                $notifyIcon.ContextMenuStrip = $menu
+
+                $restoreAction = {
+                    try {
+                        [void][BBJavisWin32]::ShowWindow($Hwnd, 9)
+                        [void][BBJavisWin32]::SetForegroundWindow($Hwnd)
+                    } catch {}
+                    try { $notifyIcon.Visible = $false } catch {}
+                    $script:isHidden = $false
+                }
+
+                $notifyIcon.add_DoubleClick($restoreAction)
+                $miShow.add_Click($restoreAction)
+                $miCopyPin.add_Click({
+                    try {
+                        $curPin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "" }
+                        if ($curPin) {
+                            [System.Windows.Forms.Clipboard]::SetText($curPin)
+                        }
+                    } catch {}
+                })
+                $miExit.add_Click({
+                    $State.ExitRequested = $true
+                    $State.StopRequested = $true
+                    try { if ($timer) { $timer.Stop() } } catch {}
+                    try { $notifyIcon.Visible = $false } catch {}
+                    try { [System.Windows.Forms.Application]::ExitThread() } catch {}
+                })
+
+                $timer = New-Object System.Windows.Forms.Timer
+                $timer.Interval = 300
+                $timer.add_Tick({
+                    if ($State.StopRequested) {
+                        try { $timer.Stop() } catch {}
+                        try { $notifyIcon.Visible = $false } catch {}
+                        try { [System.Windows.Forms.Application]::ExitThread() } catch {}
+                        return
+                    }
+                    $curPin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "----" }
+                    if ($curPin -ne $script:lastPin) {
+                        $script:lastPin = $curPin
+                        $tip = "BB_JAVIS Remote [PIN: $curPin]"
+                        if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+                        try { $notifyIcon.Text = $tip } catch {}
+                        try { $miCopyPin.Text = "Copy PIN ($curPin)" } catch {}
+                    }
+                    if (-not $script:isHidden) {
+                        try {
+                            if ([BBJavisWin32]::IsIconic($Hwnd)) {
+                                [void][BBJavisWin32]::ShowWindow($Hwnd, 0)
+                                $notifyIcon.Visible = $true
+                                $script:isHidden = $true
+                            }
+                        } catch {}
+                    }
+                })
+                $timer.Start()
+                [System.Windows.Forms.Application]::Run()
+            } catch {
+            } finally {
+                if ($timer) { try { $timer.Stop(); $timer.Dispose() } catch {} }
+                if ($notifyIcon) { try { $notifyIcon.Visible = $false; $notifyIcon.Dispose() } catch {} }
+                if ($menu) { try { $menu.Dispose() } catch {} }
+                if ($ownsIcon -and $appIcon) { try { $appIcon.Dispose() } catch {} }
+            }
+        }).AddArgument($script:TrayState).AddArgument($hwnd).AddArgument($PID)
+
+        $script:TrayState.Runspace = $rs
+        $script:TrayState.PowerShell = $ps
+        $script:TrayState.AsyncResult = $ps.BeginInvoke()
+    } catch {}
+}
+
+function Stop-JavisTrayController {
+    try {
+        if (-not $script:TrayState) { return }
+        $script:TrayState.StopRequested = $true
+        $ar = $script:TrayState.AsyncResult
+        $ps = $script:TrayState.PowerShell
+        $rs = $script:TrayState.Runspace
+        if ($ar) {
+            $deadline = [DateTime]::UtcNow.AddMilliseconds(1500)
+            while (-not $ar.IsCompleted -and [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 50
+            }
+        }
+        if ($ps) {
+            try {
+                if ($ar -and $ar.IsCompleted) { $null = $ps.EndInvoke($ar) }
+                else { $ps.Stop() }
+            } catch {}
+            try { $ps.Dispose() } catch {}
+        }
+        if ($rs) {
+            try { $rs.Close(); $rs.Dispose() } catch {}
+        }
+        $script:TrayState.AsyncResult = $null
+        $script:TrayState.PowerShell = $null
+        $script:TrayState.Runspace = $null
+    } catch {}
+}
+
+$script:cleanExitDone = $false
 $cleanExitAction = {
-    if ($script:isExiting) { return }
     $script:isExiting = $true
+    Stop-JavisTrayController
+    if ($script:cleanExitDone) { return }
+    $script:cleanExitDone = $true
     foreach ($tid in @($script:ActiveTunnels.Keys)) {
         Close-JavisTunnelById -TunnelId $tid
     }
@@ -1677,6 +1868,10 @@ $cleanExitAction = {
 }
 
 function Invoke-IdleTimeoutShutdownIfExpired {
+    if ($script:TrayState -and $script:TrayState.ExitRequested) {
+        $script:isExiting = $true
+        return
+    }
     # Active on-demand tunnels defer the idle timer until they close or expire
     if ($script:ActiveTunnels -and $script:ActiveTunnels.Count -gt 0) {
         $script:LastActivityUtc = [DateTime]::UtcNow
@@ -1694,6 +1889,8 @@ try {
     [Console]::add_CancelKeyPress([ConsoleCancelEventHandler]{ param($s, $e) & $cleanExitAction })
 } catch {}
 
+Start-JavisTrayController
+
 while (-not $script:isExiting -and ([string]::IsNullOrWhiteSpace($script:DeviceToken) -or $script:PairedAdmins.Count -eq 0)) {
     try {
         Invoke-DevicePairing
@@ -1701,6 +1898,10 @@ while (-not $script:isExiting -and ([string]::IsNullOrWhiteSpace($script:DeviceT
         Write-Host "[PAIRING] Unexpected error during pairing ($($_.Exception.Message)). Retrying in 5s..." -ForegroundColor Yellow
         Start-Sleep -Seconds 5
     }
+}
+if ($script:isExiting) {
+    & $cleanExitAction
+    return
 }
 
 function Send-EncryptedJobResult {
