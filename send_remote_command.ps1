@@ -1630,6 +1630,81 @@ function Send-SignedJobAndWait {
         envelope    = $envObj
     } | ConvertTo-Json -Depth 7 -Compress
 
+    # Fast Lane: Real-time WebSocket Durable Object Relay (1 HTTP round-trip)
+    $wsExecUrl = $BaseUrl + "ws/exec/$DeviceId"
+    $wsReq = [System.Net.HttpWebRequest]::Create($wsExecUrl)
+    $wsReq.Method = "POST"
+    $wsReq.Timeout = ($WaitSec + 10) * 1000
+    $wsReq.ReadWriteTimeout = ($WaitSec + 10) * 1000
+    $wsReq.KeepAlive = $false
+    $wsReq.Headers["X-Javis-Key"] = $script:JavisApiKey
+    $wsReq.ContentType = "application/json; charset=utf-8"
+    $wsBytes = $utf8NoBom.GetBytes($jobDoc)
+    $wsReq.ContentLength = $wsBytes.Length
+    $wsResultObj = $null
+    $wsAuthError = $null
+    $wsTimedOut = $false
+    try {
+        $wsReqStream = $wsReq.GetRequestStream()
+        try { $wsReqStream.Write($wsBytes, 0, $wsBytes.Length) }
+        finally { $wsReqStream.Close() }
+
+        $wsResp = $wsReq.GetResponse()
+        try {
+            $wsRespStream = $wsResp.GetResponseStream()
+            $wsReader = New-Object System.IO.StreamReader($wsRespStream, $utf8NoBom)
+            $wsRaw = $wsReader.ReadToEnd()
+            $wsReader.Close()
+            $wsRespStream.Close()
+            if ($wsRaw) {
+                $wsDoc = $wsRaw | ConvertFrom-Json -ErrorAction SilentlyContinue
+                if ($wsDoc -and $wsDoc.result_envelope) {
+                    $wsResultObj = $wsDoc
+                }
+            }
+        } finally {
+            $wsResp.Close()
+        }
+    } catch [System.Net.WebException] {
+        $webResp = $_.Exception.Response
+        if ($webResp) {
+            $sc = 0
+            try { $sc = [int]$webResp.StatusCode } catch {}
+            $errBody = ""
+            try {
+                $es = $webResp.GetResponseStream()
+                $er = New-Object System.IO.StreamReader($es, $utf8NoBom)
+                $errBody = $er.ReadToEnd()
+                $er.Close()
+                $es.Close()
+                $webResp.Close()
+            } catch {}
+            if ($sc -eq 401) {
+                $errObj = $errBody | ConvertFrom-Json -ErrorAction SilentlyContinue
+                $msg = if ($errObj -and $errObj.message) { $errObj.message } else { "Unauthorized" }
+                $wsAuthError = "Access Denied (401): $msg. Run send_remote_command.bat -LicenseKey JAVIS-XXXX-XXXX-XXXX to activate a valid license."
+            } elseif ($sc -eq 504) {
+                $wsTimedOut = $true
+            }
+        }
+    } catch {}
+    finally {
+        try { $wsReq.Abort() } catch {}
+    }
+
+    if ($wsAuthError) { throw $wsAuthError }
+    if ($wsTimedOut) { throw "Timed out waiting for job $jobId." }
+
+    if ($wsResultObj) {
+        $resPlain = Unprotect-JavisPayload -Envelope $wsResultObj.result_envelope -RecipientPrivXml $script:AdminPrivXml -ExpectedSenderPubXml $targetPubXml -ExpectedJobId $jobId -MaxSkewSec 300
+        return @{
+            status    = $wsResultObj.status
+            exit_code = $wsResultObj.exit_code
+            data      = ($resPlain | ConvertFrom-Json)
+        }
+    }
+
+    # Fallback Lane: Firebase RTDB PUT + Poll + DELETE (100% backward compatible)
     $jobUrl = $BaseUrl + "jobs/$DeviceId/$jobId.json"
     $null = Invoke-GatewayHttp -Uri $jobUrl -Method "PUT" -Body $jobDoc -TimeoutSec 15
 

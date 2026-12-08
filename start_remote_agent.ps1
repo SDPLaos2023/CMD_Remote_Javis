@@ -2200,18 +2200,18 @@ function Resolve-TrustedAdminPubXml {
 }
 
 function Execute-RemoteJob {
-    param([string]$JobId, $JobDetails)
+    param([string]$JobId, $JobDetails, [switch]$ReturnResult)
 
     $adminId = if ($JobDetails.admin_id) { $JobDetails.admin_id.ToString() } else { "" }
     $adminPubXml = Resolve-TrustedAdminPubXml -AdminId $adminId
     if ([string]::IsNullOrWhiteSpace($adminPubXml)) {
         Write-Host "[SECURITY] Rejected job $JobId from unauthorized or revoked admin '$adminId'." -ForegroundColor Red
-        return
+        return $null
     }
 
     if (-not $JobDetails.envelope) {
         Write-Host "[SECURITY] Rejected unsigned plaintext job $JobId." -ForegroundColor Red
-        return
+        return $null
     }
 
     try {
@@ -2219,7 +2219,7 @@ function Execute-RemoteJob {
         $payload = $plainJson | ConvertFrom-Json
     } catch {
         Write-Host "[SECURITY] Job $JobId signature/decryption failed: $_" -ForegroundColor Red
-        return
+        return $null
     }
 
     $script:LastActivityUtc = [DateTime]::UtcNow
@@ -2309,6 +2309,7 @@ function Execute-RemoteJob {
         $null = Add-JavisAuditEntry -AuditDir $localAuditRoot -JobId $JobId -AdminId $adminId -Mode $mode -DbProfile $dbProfile -CommandText $cmdTextForAudit -ExitCode $exitCode -RowsAffected $rowsAffected
     } catch {}
 
+    $metaBody = $null
     try {
         $metaBody = @{
             job_id         = $JobId
@@ -2318,10 +2319,29 @@ function Execute-RemoteJob {
             command_sha256 = (Get-JavisSha256Hex -Text $cmdTextForAudit)
             status         = $(if ($exitCode -eq 0) { "completed" } else { "failed" })
         } | ConvertTo-Json -Compress
-        $null = Invoke-GatewayHttp -Uri ($BaseUrl + "audit") -Method "POST" -Body $metaBody -TimeoutSec 5
     } catch {}
 
     $finalStatus = if ($exitCode -eq 0) { "completed" } else { "failed" }
+    if ($ReturnResult.IsPresent) {
+        $plainJsonOut = $resData | ConvertTo-Json -Depth 5 -Compress
+        $resEnv = (Protect-JavisPayload -PlainJson $plainJsonOut -RecipientPubXml $adminPubXml -SenderPrivXml $script:DevicePrivXml -JobId $JobId) | ConvertFrom-Json
+        $script:LastActivityUtc = [DateTime]::UtcNow
+        return @{
+            result = @{
+                type            = "result"
+                job_id          = $JobId
+                status          = $finalStatus
+                exit_code       = $exitCode
+                completed_at    = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                result_envelope = $resEnv
+            }
+            audit_body = $metaBody
+        }
+    }
+
+    if ($metaBody) {
+        try { $null = Invoke-GatewayHttp -Uri ($BaseUrl + "audit") -Method "POST" -Body $metaBody -TimeoutSec 5 } catch {}
+    }
     Send-EncryptedJobResult -JobId $JobId -AdminPubXml $adminPubXml -Status $finalStatus -ExitCode $exitCode -PlainResult $resData
     $script:LastActivityUtc = [DateTime]::UtcNow
 }
@@ -2345,6 +2365,146 @@ Write-Host "====================================================================
 
 $script:lastProcessedJob = ""
 $script:FastPollUntilUtc = [DateTime]::MinValue
+$script:WsRetryAfterUtc = [DateTime]::MinValue
+
+function Send-JavisWsText {
+    param(
+        [Parameter(Mandatory = $true)][System.Net.WebSockets.ClientWebSocket]$Ws,
+        [Parameter(Mandatory = $true)][string]$Text
+    )
+    $bytes = $utf8NoBom.GetBytes($Text)
+    $seg = New-Object "System.ArraySegment[byte]" (,$bytes)
+    $cts = New-Object System.Threading.CancellationTokenSource(10000)
+    try {
+        $sendTask = $Ws.SendAsync($seg, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token)
+        if (-not $sendTask.Wait(10000)) {
+            throw "WebSocket send timed out"
+        }
+    } finally {
+        $cts.Dispose()
+    }
+}
+
+function Invoke-JavisWebSocketLoop {
+    $ws = $null
+    $ms = $null
+    $connected = $false
+    try {
+        $wsUrl = ($BaseUrl -replace "^https://", "wss://" -replace "^http://", "ws://") + "ws/device/$($script:DeviceId)"
+        $ws = New-Object System.Net.WebSockets.ClientWebSocket
+        $ws.Options.SetRequestHeader("X-Javis-Key", $script:DeviceToken)
+        $ws.Options.KeepAliveInterval = [TimeSpan]::FromSeconds(20)
+
+        $connCts = New-Object System.Threading.CancellationTokenSource(10000)
+        try {
+            $connTask = $ws.ConnectAsync([Uri]$wsUrl, $connCts.Token)
+            if (-not $connTask.Wait(10000) -or $ws.State -ne [System.Net.WebSockets.WebSocketState]::Open) {
+                return $false
+            }
+        } finally {
+            $connCts.Dispose()
+        }
+
+        $connected = $true
+        Update-JavisConsoleTitle -State "WS-ONLINE"
+
+        $buf = New-Object byte[] 65536
+        $ms = New-Object System.IO.MemoryStream
+        $lastPingUtc = [DateTime]::UtcNow
+        $lastLegacyPollUtc = [DateTime]::UtcNow
+
+        while (-not $script:isExiting -and $ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+            Close-ExpiredTunnels
+            Invoke-IdleTimeoutShutdownIfExpired
+            if ($script:isExiting) { break }
+            if ($script:restartRequested) {
+                $script:restartRequested = $false
+                [GC]::Collect()
+            }
+            if (([DateTime]::UtcNow - $script:LastHeartbeatUtc).TotalSeconds -ge 28) {
+                Update-DeviceHeartbeat -Status "online"
+            }
+            Update-JavisConsoleTitle -State "WS-ONLINE"
+
+            $seg = New-Object "System.ArraySegment[byte]" (,$buf)
+            $recvTask = $ws.ReceiveAsync($seg, [System.Threading.CancellationToken]::None)
+            $gotFrame = $false
+            while (-not $script:isExiting) {
+                if ($recvTask.Wait(1500)) {
+                    $gotFrame = $true
+                    break
+                }
+                Close-ExpiredTunnels
+                Invoke-IdleTimeoutShutdownIfExpired
+                if ($script:isExiting) { break }
+                if (([DateTime]::UtcNow - $script:LastHeartbeatUtc).TotalSeconds -ge 28) {
+                    Update-DeviceHeartbeat -Status "online"
+                }
+                Update-JavisConsoleTitle -State "WS-ONLINE"
+                if (([DateTime]::UtcNow - $lastPingUtc).TotalSeconds -ge 25) {
+                    $lastPingUtc = [DateTime]::UtcNow
+                    try { Send-JavisWsText -Ws $ws -Text '{"type":"ping"}' } catch { break }
+                }
+                if (([DateTime]::UtcNow - $lastLegacyPollUtc).TotalSeconds -ge 15) {
+                    $lastLegacyPollUtc = [DateTime]::UtcNow
+                    $null = Invoke-PollPendingJobsOnce
+                }
+            }
+            if (-not $gotFrame -or $script:isExiting) { break }
+
+            $res = $recvTask.Result
+            if ($res.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) {
+                break
+            }
+            if ($res.Count -gt 0) {
+                $ms.Write($buf, 0, $res.Count)
+            }
+            if ($res.EndOfMessage) {
+                $msgText = $utf8NoBom.GetString($ms.ToArray())
+                $ms.SetLength(0)
+                if ($res.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Text -and -not [string]::IsNullOrWhiteSpace($msgText)) {
+                    $msgObj = $msgText | ConvertFrom-Json -ErrorAction SilentlyContinue
+                    if ($msgObj -and $msgObj.type -eq "job" -and $msgObj.job_id -and $msgObj.job) {
+                        $jId = $msgObj.job_id.ToString()
+                        if ($jId -ne $script:lastProcessedJob) {
+                            $wsOut = $null
+                            try {
+                                $wsOut = Execute-RemoteJob -JobId $jId -JobDetails $msgObj.job -ReturnResult
+                                $script:lastProcessedJob = $jId
+                            } catch {
+                                Write-Host "[WARN] WS job $jId error: $($_.Exception.Message)" -ForegroundColor Yellow
+                            }
+                            if ($wsOut -and $wsOut.result) {
+                                $resJson = $wsOut.result | ConvertTo-Json -Depth 7 -Compress
+                                Send-JavisWsText -Ws $ws -Text $resJson
+                                if ($wsOut.audit_body) {
+                                    try { $null = Invoke-GatewayHttp -Uri ($BaseUrl + "audit") -Method "POST" -Body $wsOut.audit_body -TimeoutSec 5 } catch {}
+                                }
+                            }
+                            Update-DeviceHeartbeat -Status "online"
+                            Update-JavisConsoleTitle -State "WS-ONLINE"
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        # Return $connected so caller knows whether to reconnect WS or fall back to SSE
+    } finally {
+        if ($ms) { try { $ms.Dispose() } catch {} }
+        if ($ws) {
+            try {
+                if ($ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+                    $closeCts = New-Object System.Threading.CancellationTokenSource(1500)
+                    try { $null = $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, "bye", $closeCts.Token).Wait(1500) } catch {}
+                    finally { $closeCts.Dispose() }
+                }
+            } catch {}
+            try { $ws.Dispose() } catch {}
+        }
+    }
+    return $connected
+}
 
 function Invoke-PollPendingJobsOnce {
     try {
@@ -2380,6 +2540,21 @@ try {
         if ($script:restartRequested) {
             $script:restartRequested = $false
             [GC]::Collect()
+        }
+
+        # Fast Lane: Real-time WebSocket via Durable Objects (auto-fallback to SSE/Poll if unavailable)
+        if ([DateTime]::UtcNow -ge $script:WsRetryAfterUtc) {
+            $wsRan = Invoke-JavisWebSocketLoop
+            if ($script:isExiting) { break }
+            if ($wsRan) {
+                $script:WsRetryAfterUtc = [DateTime]::MinValue
+                Update-JavisConsoleTitle -State "RECONNECT"
+                $null = Invoke-PollPendingJobsOnce
+                Start-Sleep -Seconds 1
+                continue
+            } else {
+                $script:WsRetryAfterUtc = [DateTime]::UtcNow.AddSeconds(45)
+            }
         }
 
         # Adaptive Fast-Poll window (30s after any completed job) for low-latency consecutive commands
