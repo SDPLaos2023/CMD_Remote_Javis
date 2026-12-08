@@ -133,6 +133,22 @@ function Protect-JavisPayload {
     $aes.IV = $iv
 
     $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($PlainJson)
+    $cmpMode = $null
+    if ($plainBytes.Length -gt 2048) {
+        $gzMs = New-Object System.IO.MemoryStream
+        $gzStream = $null
+        try {
+            $gzStream = New-Object System.IO.Compression.GZipStream($gzMs, [System.IO.Compression.CompressionMode]::Compress, $true)
+            $gzStream.Write($plainBytes, 0, $plainBytes.Length)
+            $gzStream.Close()
+            $gzStream = $null
+            $plainBytes = $gzMs.ToArray()
+            $cmpMode = "gzip"
+        } finally {
+            if ($gzStream) { try { $gzStream.Dispose() } catch {} }
+            try { $gzMs.Dispose() } catch {}
+        }
+    }
     $ctBytes = $null
     $enc = $aes.CreateEncryptor()
     try {
@@ -184,7 +200,7 @@ function Protect-JavisPayload {
         $rsaSign.Dispose()
     }
 
-    return (@{
+    $envHash = @{
         v      = 2
         ts     = $TimestampUtc
         job_id = $JobId
@@ -193,7 +209,11 @@ function Protect-JavisPayload {
         ct     = $ctB64
         mac    = $macB64
         sig    = $sigB64
-    } | ConvertTo-Json -Compress)
+    }
+    if ($cmpMode) {
+        $envHash.cmp = $cmpMode
+    }
+    return ($envHash | ConvertTo-Json -Compress)
 }
 
 function Unprotect-JavisPayload {
@@ -280,11 +300,27 @@ function Unprotect-JavisPayload {
     $dec = $aes.CreateDecryptor()
     try {
         $plainBytes = $dec.TransformFinalBlock($ctBytes, 0, $ctBytes.Length)
-        return [System.Text.Encoding]::UTF8.GetString($plainBytes)
     } finally {
         $dec.Dispose()
         $aes.Dispose()
     }
+
+    if ($Envelope.PSObject.Properties["cmp"] -and $Envelope.cmp -eq "gzip") {
+        $inMs = New-Object System.IO.MemoryStream(,$plainBytes)
+        $outMs = New-Object System.IO.MemoryStream
+        $gzDec = $null
+        try {
+            $gzDec = New-Object System.IO.Compression.GZipStream($inMs, [System.IO.Compression.CompressionMode]::Decompress)
+            $gzDec.CopyTo($outMs)
+            $plainBytes = $outMs.ToArray()
+        } finally {
+            if ($gzDec) { try { $gzDec.Dispose() } catch {} }
+            try { $outMs.Dispose() } catch {}
+            try { $inMs.Dispose() } catch {}
+        }
+    }
+
+    return [System.Text.Encoding]::UTF8.GetString($plainBytes)
 }
 
 function Test-JavisReadOnlySql {
@@ -2162,9 +2198,74 @@ function Stop-JavisTrayController {
     } catch {}
 }
 
+$script:NetMonitorReady = $false
+$script:LastNetChangeCount = 0
+
+function Start-JavisNetworkMonitor {
+    try {
+        if (-not ("BBJavisNetMonitor" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Threading;
+using System.Net.NetworkInformation;
+public static class BBJavisNetMonitor {
+    public static int ChangeCount = 0;
+    public static int IsAvailable = 1;
+    private static bool _started = false;
+    private static void OnAvail(object s, NetworkAvailabilityEventArgs e) {
+        Interlocked.Exchange(ref IsAvailable, e.IsAvailable ? 1 : 0);
+        Interlocked.Increment(ref ChangeCount);
+    }
+    private static void OnAddr(object s, EventArgs e) {
+        Interlocked.Increment(ref ChangeCount);
+    }
+    public static void Start() {
+        if (_started) return;
+        _started = true;
+        NetworkChange.NetworkAvailabilityChanged += OnAvail;
+        NetworkChange.NetworkAddressChanged += OnAddr;
+    }
+    public static void Stop() {
+        if (!_started) return;
+        _started = false;
+        try { NetworkChange.NetworkAvailabilityChanged -= OnAvail; } catch {}
+        try { NetworkChange.NetworkAddressChanged -= OnAddr; } catch {}
+    }
+}
+"@ -ErrorAction SilentlyContinue
+        }
+        if ("BBJavisNetMonitor" -as [type]) {
+            [BBJavisNetMonitor]::Start()
+            $script:LastNetChangeCount = [BBJavisNetMonitor]::ChangeCount
+            $script:NetMonitorReady = $true
+        }
+    } catch {}
+}
+
+function Stop-JavisNetworkMonitor {
+    if (-not $script:NetMonitorReady) { return }
+    try { [BBJavisNetMonitor]::Stop() } catch {}
+    $script:NetMonitorReady = $false
+}
+
+function Test-JavisNetworkChanged {
+    if (-not $script:NetMonitorReady) { return $false }
+    try {
+        $cur = [BBJavisNetMonitor]::ChangeCount
+        if ($cur -ne $script:LastNetChangeCount) {
+            $script:LastNetChangeCount = $cur
+            $script:ReconnectAttempt = 0
+            $script:WsRetryAfterUtc = [DateTime]::MinValue
+            return $true
+        }
+    } catch {}
+    return $false
+}
+
 $script:cleanExitDone = $false
 $cleanExitAction = {
     $script:isExiting = $true
+    Stop-JavisNetworkMonitor
     Stop-JavisTrayController
     if ($script:cleanExitDone) { return }
     $script:cleanExitDone = $true
@@ -2199,6 +2300,7 @@ try {
     [Console]::add_CancelKeyPress([ConsoleCancelEventHandler]{ param($s, $e) & $cleanExitAction })
 } catch {}
 
+Start-JavisNetworkMonitor
 Start-JavisTrayController
 Invoke-JavisTrimWorkingSet
 
@@ -2636,26 +2738,26 @@ function Execute-RemoteJob {
     $script:LastActivityUtc = [DateTime]::UtcNow
 }
 
-Invoke-JavisTrimWorkingSet
-Update-DeviceHeartbeat -Status "online"
-
-Write-Host "======================================================================" -ForegroundColor DarkCyan
-Write-Host "         BB_JAVIS ZERO-TRUST REMOTE AGENT (E2E + TUNNEL READY)        " -ForegroundColor Yellow
-Write-Host "======================================================================" -ForegroundColor DarkCyan
-Write-Host "  -> Remote PIN : [ $($script:DeviceId) ]" -ForegroundColor Green
-Write-Host "  -> Host Alias : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor Cyan
-Write-Host "  -> Tenant     : $($script:TenantId)" -ForegroundColor White
-Write-Host "  -> Gateway    : $BaseUrl" -ForegroundColor Gray
-$resNow = Get-JavisAgentResourceUsage
-Write-Host "  -> Agent Used : RAM ~$($resNow.RamMb) MB | CPU ~$($resNow.CpuPct)%" -ForegroundColor Gray
-if ($IdleTimeoutMinutes -gt 0) {
-    Write-Host "  -> Auto-Close : Idle timeout $IdleTimeoutMinutes min (temp mode)" -ForegroundColor Gray
-}
-Write-Host "======================================================================" -ForegroundColor DarkCyan
-
 $script:lastProcessedJob = ""
 $script:FastPollUntilUtc = [DateTime]::MinValue
 $script:WsRetryAfterUtc = [DateTime]::MinValue
+$script:ReconnectAttempt = 0
+$script:BackoffStepsSec = @(1, 2, 5, 10, 20, 30)
+$script:JitterRng = New-Object System.Random
+
+function Invoke-JavisSmartBackoffSleep {
+    $idx = [Math]::Min($script:ReconnectAttempt, $script:BackoffStepsSec.Length - 1)
+    $baseSec = $script:BackoffStepsSec[$idx]
+    $script:ReconnectAttempt = [Math]::Min($script:ReconnectAttempt + 1, $script:BackoffStepsSec.Length - 1)
+    $jitterMs = $script:JitterRng.Next(0, 500)
+    $totalMs = ($baseSec * 1000) + $jitterMs
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $script:isExiting -and $sw.ElapsedMilliseconds -lt $totalMs) {
+        if (Test-JavisNetworkChanged) { break }
+        $rem = [int][Math]::Min(250, [Math]::Max(50, $totalMs - $sw.ElapsedMilliseconds))
+        Start-Sleep -Milliseconds $rem
+    }
+}
 
 function Send-JavisWsText {
     param(
@@ -2675,27 +2777,41 @@ function Send-JavisWsText {
     }
 }
 
-function Invoke-JavisWebSocketLoop {
+function Connect-JavisWebSocket {
+    param([int]$TimeoutMs = 10000)
     $ws = $null
-    $ms = $null
-    $connected = $false
+    $connCts = $null
     try {
         $wsUrl = ($BaseUrl -replace "^https://", "wss://" -replace "^http://", "ws://") + "ws/device/$($script:DeviceId)"
         $ws = New-Object System.Net.WebSockets.ClientWebSocket
         $ws.Options.SetRequestHeader("X-Javis-Key", $script:DeviceToken)
         $ws.Options.KeepAliveInterval = [TimeSpan]::FromSeconds(20)
+        $connCts = New-Object System.Threading.CancellationTokenSource($TimeoutMs)
+        $connTask = $ws.ConnectAsync([Uri]$wsUrl, $connCts.Token)
+        if ($connTask.Wait($TimeoutMs) -and $ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+            return $ws
+        }
+    } catch {}
+    finally {
+        if ($connCts) { try { $connCts.Dispose() } catch {} }
+    }
+    if ($ws) { try { $ws.Dispose() } catch {} }
+    return $null
+}
 
-        $connCts = New-Object System.Threading.CancellationTokenSource(10000)
-        try {
-            $connTask = $ws.ConnectAsync([Uri]$wsUrl, $connCts.Token)
-            if (-not $connTask.Wait(10000) -or $ws.State -ne [System.Net.WebSockets.WebSocketState]::Open) {
-                return $false
-            }
-        } finally {
-            $connCts.Dispose()
+function Invoke-JavisWebSocketLoop {
+    param([System.Net.WebSockets.ClientWebSocket]$ExistingWs = $null)
+    $ws = $ExistingWs
+    $ms = $null
+    $connected = $false
+    try {
+        if (-not $ws -or $ws.State -ne [System.Net.WebSockets.WebSocketState]::Open) {
+            $ws = Connect-JavisWebSocket -TimeoutMs 10000
+            if (-not $ws) { return $false }
         }
 
         $connected = $true
+        $script:ReconnectAttempt = 0
         Update-JavisConsoleTitle -State "WS-ONLINE"
 
         $buf = New-Object byte[] 65536
@@ -2706,7 +2822,7 @@ function Invoke-JavisWebSocketLoop {
         while (-not $script:isExiting -and $ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
             Close-ExpiredTunnels
             Invoke-IdleTimeoutShutdownIfExpired
-            if ($script:isExiting) { break }
+            if ($script:isExiting -or (Test-JavisNetworkChanged)) { break }
             if ($script:restartRequested) {
                 $script:restartRequested = $false
                 [GC]::Collect()
@@ -2726,14 +2842,14 @@ function Invoke-JavisWebSocketLoop {
                 }
                 Close-ExpiredTunnels
                 Invoke-IdleTimeoutShutdownIfExpired
-                if ($script:isExiting) { break }
+                if ($script:isExiting -or (Test-JavisNetworkChanged)) { break }
                 if (([DateTime]::UtcNow - $script:LastHeartbeatUtc).TotalSeconds -ge 28) {
                     Update-DeviceHeartbeat -Status "online"
                 }
                 Update-JavisConsoleTitle -State "WS-ONLINE"
-                if (([DateTime]::UtcNow - $lastPingUtc).TotalSeconds -ge 25) {
+                if (([DateTime]::UtcNow - $lastPingUtc).TotalSeconds -ge 20) {
                     $lastPingUtc = [DateTime]::UtcNow
-                    try { Send-JavisWsText -Ws $ws -Text '{"type":"ping"}' } catch { break }
+                    try { Send-JavisWsText -Ws $ws -Text "ping" } catch { break }
                 }
                 if (([DateTime]::UtcNow - $lastLegacyPollUtc).TotalSeconds -ge 15) {
                     $lastLegacyPollUtc = [DateTime]::UtcNow
@@ -2753,6 +2869,9 @@ function Invoke-JavisWebSocketLoop {
                 $msgText = $utf8NoBom.GetString($ms.ToArray())
                 $ms.SetLength(0)
                 if ($res.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Text -and -not [string]::IsNullOrWhiteSpace($msgText)) {
+                    if ($msgText -eq "pong") {
+                        continue
+                    }
                     $msgObj = $msgText | ConvertFrom-Json -ErrorAction SilentlyContinue
                     if ($msgObj -and $msgObj.type -eq "job" -and $msgObj.job_id -and $msgObj.job) {
                         $jId = $msgObj.job_id.ToString()
@@ -2796,6 +2915,29 @@ function Invoke-JavisWebSocketLoop {
     return $connected
 }
 
+Invoke-JavisTrimWorkingSet
+# Cold-start optimization: establish WebSocket Fast Lane before announcing ONLINE (3s cap, safe fallback)
+$script:InitialWs = Connect-JavisWebSocket -TimeoutMs 3000
+Update-DeviceHeartbeat -Status "online"
+if ($script:InitialWs) {
+    Update-JavisConsoleTitle -State "WS-ONLINE"
+}
+
+Write-Host "======================================================================" -ForegroundColor DarkCyan
+Write-Host "         BB_JAVIS ZERO-TRUST REMOTE AGENT (E2E + TUNNEL READY)        " -ForegroundColor Yellow
+Write-Host "======================================================================" -ForegroundColor DarkCyan
+Write-Host "  -> Remote PIN : [ $($script:DeviceId) ]" -ForegroundColor Green
+Write-Host "  -> Host Alias : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor Cyan
+Write-Host "  -> Tenant     : $($script:TenantId)" -ForegroundColor White
+Write-Host "  -> Gateway    : $BaseUrl" -ForegroundColor Gray
+Write-Host "  -> Transport  : $(if ($script:InitialWs) { 'WebSocket Fast Lane (Ready)' } else { 'SSE / Adaptive Fallback' })" -ForegroundColor Gray
+$resNow = Get-JavisAgentResourceUsage
+Write-Host "  -> Agent Used : RAM ~$($resNow.RamMb) MB | CPU ~$($resNow.CpuPct)%" -ForegroundColor Gray
+if ($IdleTimeoutMinutes -gt 0) {
+    Write-Host "  -> Auto-Close : Idle timeout $IdleTimeoutMinutes min (temp mode)" -ForegroundColor Gray
+}
+Write-Host "======================================================================" -ForegroundColor DarkCyan
+
 function Invoke-PollPendingJobsOnce {
     try {
         $jsonRaw = Invoke-GatewayHttp -Uri ($BaseUrl + "jobs/$($script:DeviceId).json") -Method "GET" -TimeoutSec 5
@@ -2833,14 +2975,17 @@ try {
         }
 
         # Fast Lane: Real-time WebSocket via Durable Objects (auto-fallback to SSE/Poll if unavailable)
-        if ([DateTime]::UtcNow -ge $script:WsRetryAfterUtc) {
-            $wsRan = Invoke-JavisWebSocketLoop
+        $null = Test-JavisNetworkChanged
+        if ($script:InitialWs -or [DateTime]::UtcNow -ge $script:WsRetryAfterUtc) {
+            $preWs = $script:InitialWs
+            $script:InitialWs = $null
+            $wsRan = Invoke-JavisWebSocketLoop -ExistingWs $preWs
             if ($script:isExiting) { break }
             if ($wsRan) {
                 $script:WsRetryAfterUtc = [DateTime]::MinValue
                 Update-JavisConsoleTitle -State "RECONNECT"
                 $null = Invoke-PollPendingJobsOnce
-                Start-Sleep -Seconds 1
+                Invoke-JavisSmartBackoffSleep
                 continue
             } else {
                 $script:WsRetryAfterUtc = [DateTime]::UtcNow.AddSeconds(45)
@@ -2911,6 +3056,10 @@ try {
                     }
                     Close-ExpiredTunnels
                     Invoke-IdleTimeoutShutdownIfExpired
+                    if ($script:isExiting -or (Test-JavisNetworkChanged)) {
+                        try { $request.Abort() } catch {}
+                        break
+                    }
                     if (([DateTime]::UtcNow - $script:LastHeartbeatUtc).TotalSeconds -ge 28) {
                         Update-DeviceHeartbeat -Status "online"
                     }
@@ -2991,7 +3140,7 @@ try {
             }
             Update-JavisConsoleTitle -State "RECONNECT"
             if (-not (Invoke-PollPendingJobsOnce)) {
-                Start-Sleep -Seconds $PollIntervalSec
+                Invoke-JavisSmartBackoffSleep
             }
         } finally {
             if ($reader) { try { $reader.Dispose() } catch {} }

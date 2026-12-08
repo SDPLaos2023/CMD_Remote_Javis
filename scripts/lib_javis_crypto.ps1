@@ -103,6 +103,22 @@ function Protect-JavisPayload {
     $aes.IV = $iv
 
     $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($PlainJson)
+    $cmpMode = $null
+    if ($plainBytes.Length -gt 2048) {
+        $gzMs = New-Object System.IO.MemoryStream
+        $gzStream = $null
+        try {
+            $gzStream = New-Object System.IO.Compression.GZipStream($gzMs, [System.IO.Compression.CompressionMode]::Compress, $true)
+            $gzStream.Write($plainBytes, 0, $plainBytes.Length)
+            $gzStream.Close()
+            $gzStream = $null
+            $plainBytes = $gzMs.ToArray()
+            $cmpMode = "gzip"
+        } finally {
+            if ($gzStream) { try { $gzStream.Dispose() } catch {} }
+            try { $gzMs.Dispose() } catch {}
+        }
+    }
     $ctBytes = $null
     $enc = $aes.CreateEncryptor()
     try {
@@ -154,7 +170,7 @@ function Protect-JavisPayload {
         $rsaSign.Dispose()
     }
 
-    return (@{
+    $envHash = @{
         v      = 2
         ts     = $TimestampUtc
         job_id = $JobId
@@ -163,7 +179,11 @@ function Protect-JavisPayload {
         ct     = $ctB64
         mac    = $macB64
         sig    = $sigB64
-    } | ConvertTo-Json -Compress)
+    }
+    if ($cmpMode) {
+        $envHash.cmp = $cmpMode
+    }
+    return ($envHash | ConvertTo-Json -Compress)
 }
 
 function Unprotect-JavisPayload {
@@ -250,11 +270,27 @@ function Unprotect-JavisPayload {
     $dec = $aes.CreateDecryptor()
     try {
         $plainBytes = $dec.TransformFinalBlock($ctBytes, 0, $ctBytes.Length)
-        return [System.Text.Encoding]::UTF8.GetString($plainBytes)
     } finally {
         $dec.Dispose()
         $aes.Dispose()
     }
+
+    if ($Envelope.PSObject.Properties["cmp"] -and $Envelope.cmp -eq "gzip") {
+        $inMs = New-Object System.IO.MemoryStream(,$plainBytes)
+        $outMs = New-Object System.IO.MemoryStream
+        $gzDec = $null
+        try {
+            $gzDec = New-Object System.IO.Compression.GZipStream($inMs, [System.IO.Compression.CompressionMode]::Decompress)
+            $gzDec.CopyTo($outMs)
+            $plainBytes = $outMs.ToArray()
+        } finally {
+            if ($gzDec) { try { $gzDec.Dispose() } catch {} }
+            try { $outMs.Dispose() } catch {}
+            try { $inMs.Dispose() } catch {}
+        }
+    }
+
+    return [System.Text.Encoding]::UTF8.GetString($plainBytes)
 }
 
 function Test-JavisReadOnlySql {
