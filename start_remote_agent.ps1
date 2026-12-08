@@ -1712,16 +1712,16 @@ $script:TrayState = [hashtable]::Synchronized(@{
     AsyncResult   = $null
 })
 
-function Start-JavisTrayController {
-    try {
-        if (-not [Environment]::UserInteractive) { return }
-        if (-not ("BBJavisWin32" -as [type])) {
-            Add-Type -TypeDefinition @"
+function Ensure-JavisWin32Api {
+    if (-not ("BBJavisWin32" -as [type])) {
+        Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class BBJavisWin32 {
     [DllImport("kernel32.dll")]
     public static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll")]
+    public static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
     [DllImport("user32.dll")]
     public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")]
@@ -1730,7 +1730,27 @@ public static class BBJavisWin32 {
     public static extern bool SetForegroundWindow(IntPtr hWnd);
 }
 "@ -ErrorAction Stop
-        }
+    }
+}
+
+function Invoke-JavisTrimWorkingSet {
+    try {
+        [System.GC]::Collect()
+        [System.GC]::WaitForPendingFinalizers()
+        [System.GC]::Collect()
+        Ensure-JavisWin32Api
+        $proc = [System.Diagnostics.Process]::GetCurrentProcess()
+        [void][BBJavisWin32]::SetProcessWorkingSetSize($proc.Handle, [IntPtr](-1), [IntPtr](-1))
+        $proc.Refresh()
+        $script:LastRamMb = [int][Math]::Round($proc.WorkingSet64 / 1MB)
+        if ($script:TrayState) { $script:TrayState.RamMb = $script:LastRamMb }
+    } catch {}
+}
+
+function Start-JavisTrayController {
+    try {
+        if (-not [Environment]::UserInteractive) { return }
+        Ensure-JavisWin32Api
         $hwnd = [BBJavisWin32]::GetConsoleWindow()
         if ($hwnd -eq [IntPtr]::Zero) { return }
 
@@ -1936,6 +1956,7 @@ try {
 } catch {}
 
 Start-JavisTrayController
+Invoke-JavisTrimWorkingSet
 
 while (-not $script:isExiting -and ([string]::IsNullOrWhiteSpace($script:DeviceToken) -or $script:PairedAdmins.Count -eq 0)) {
     try {
@@ -2305,6 +2326,7 @@ function Execute-RemoteJob {
     $script:LastActivityUtc = [DateTime]::UtcNow
 }
 
+Invoke-JavisTrimWorkingSet
 Update-DeviceHeartbeat -Status "online"
 
 Write-Host "======================================================================" -ForegroundColor DarkCyan
