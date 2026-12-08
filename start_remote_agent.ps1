@@ -9,7 +9,25 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
-$script:AgentVersion = "2.7.0"
+$script:AgentVersion = "2.7.1"
+
+$script:PidLockFile = Join-Path $env:TEMP "bb_javis_agent.pid"
+if (-not $ConfigureDbProfile.IsPresent) {
+    try {
+        if (Test-Path -LiteralPath $script:PidLockFile) {
+            $rawPid = Get-Content -LiteralPath $script:PidLockFile -Raw -ErrorAction SilentlyContinue
+            $oldPid = 0
+            if ($rawPid -and [int]::TryParse($rawPid.Trim(), [ref]$oldPid) -and $oldPid -gt 0 -and $oldPid -ne $PID) {
+                $oldProc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+                if ($oldProc -and ($oldProc.ProcessName -ieq "powershell" -or $oldProc.ProcessName -ieq "pwsh")) {
+                    Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
+                    Start-Sleep -Milliseconds 300
+                }
+            }
+        }
+        [System.IO.File]::WriteAllText($script:PidLockFile, $PID.ToString())
+    } catch {}
+}
 
 $script:IsAdmin = $false
 try {
@@ -2685,6 +2703,14 @@ $cleanExitAction = {
         try { $null = Invoke-GatewayHttp -Uri ($BaseUrl + "jobs/$($script:DeviceId).json") -Method "DELETE" -TimeoutSec 5 } catch {}
         try { $null = Invoke-GatewayHttp -Uri ($BaseUrl + "devices/$($script:DeviceId).json") -Method "DELETE" -TimeoutSec 5 } catch {}
     }
+    try {
+        if ($script:PidLockFile -and (Test-Path -LiteralPath $script:PidLockFile)) {
+            $lockVal = Get-Content -LiteralPath $script:PidLockFile -Raw -ErrorAction SilentlyContinue
+            if ($lockVal -and $lockVal.Trim() -eq $PID.ToString()) {
+                Remove-Item -LiteralPath $script:PidLockFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
 }
 
 function Invoke-IdleTimeoutShutdownIfExpired {
