@@ -5,12 +5,11 @@ param (
     [string]$DbProfileName = "",
     [string]$DbConnectionString = "",
     [int]$PollIntervalSec = 3,
-    [double]$IdleTimeoutMinutes = 300,
-    [switch]$NoElevate
+    [double]$IdleTimeoutMinutes = 300
 )
 
 $ErrorActionPreference = "Stop"
-$script:AgentVersion = "2.5.2"
+$script:AgentVersion = "2.5.3"
 
 $script:IsAdmin = $false
 try {
@@ -18,34 +17,6 @@ try {
     $script:IsAdmin = $wp.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 } catch {}
 $script:PrivilegeLabel = if ($script:IsAdmin) { "ADMIN" } else { "USER" }
-
-if (-not $script:IsAdmin -and -not $NoElevate.IsPresent -and $env:JAVIS_NO_ELEVATE -ne "1" -and [Environment]::UserInteractive) {
-    try {
-        if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
-            $elevArgs = [System.Collections.Generic.List[string]]::new()
-            $elevArgs.Add("-NoProfile")
-            $elevArgs.Add("-ExecutionPolicy")
-            $elevArgs.Add("Bypass")
-            $elevArgs.Add("-File")
-            $elevArgs.Add("`"$PSCommandPath`"")
-            $elevArgs.Add("-NoElevate")
-            if (-not [string]::IsNullOrWhiteSpace($GatewayUrl)) { $elevArgs.Add("-GatewayUrl"); $elevArgs.Add("`"$GatewayUrl`"") }
-            if (-not [string]::IsNullOrWhiteSpace($DeviceName)) { $elevArgs.Add("-DeviceName"); $elevArgs.Add("`"$DeviceName`"") }
-            if ($ConfigureDbProfile.IsPresent) { $elevArgs.Add("-ConfigureDbProfile") }
-            if (-not [string]::IsNullOrWhiteSpace($DbProfileName)) { $elevArgs.Add("-DbProfileName"); $elevArgs.Add("`"$DbProfileName`"") }
-            if (-not [string]::IsNullOrWhiteSpace($DbConnectionString)) { $elevArgs.Add("-DbConnectionString"); $elevArgs.Add("`"$DbConnectionString`"") }
-            if ($PSBoundParameters.ContainsKey("PollIntervalSec")) { $elevArgs.Add("-PollIntervalSec"); $elevArgs.Add("$PollIntervalSec") }
-            if ($PSBoundParameters.ContainsKey("IdleTimeoutMinutes")) { $elevArgs.Add("-IdleTimeoutMinutes"); $elevArgs.Add("$IdleTimeoutMinutes") }
-            Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $elevArgs.ToArray() | Out-Null
-        } else {
-            $iexCmd = '"[Net.ServicePointManager]::SecurityProtocol=3072; $env:JAVIS_NO_ELEVATE=''1''; irm da.gd/bbj | iex"'
-            Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $iexCmd) | Out-Null
-        }
-        exit 0
-    } catch {
-        Write-Host "[INFO] UAC declined; continuing in Standard User mode." -ForegroundColor Yellow
-    }
-}
 
 function Show-JavisStartupProgress {
     param(
