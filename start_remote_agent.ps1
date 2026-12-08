@@ -9,7 +9,7 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
-$script:AgentVersion = "2.5.3"
+$script:AgentVersion = "2.5.4"
 
 $script:IsAdmin = $false
 try {
@@ -1840,6 +1840,52 @@ $script:DevicePubXml = $kp.PublicXml
 
 $script:LastActivityUtc = [DateTime]::UtcNow
 
+function Get-JavisBigPinLines {
+    param([Parameter(Mandatory = $true)][string]$Pin)
+    $digits = @{
+        '0' = @('#####', '#   #', '#   #', '#   #', '#####')
+        '1' = @('  ## ', ' # # ', '   # ', '   # ', ' ####')
+        '2' = @('#####', '    #', '#####', '#    ', '#####')
+        '3' = @('#####', '    #', '#####', '    #', '#####')
+        '4' = @('#   #', '#   #', '#####', '    #', '    #')
+        '5' = @('#####', '#    ', '#####', '    #', '#####')
+        '6' = @('#####', '#    ', '#####', '#   #', '#####')
+        '7' = @('#####', '    #', '   # ', '  #  ', '  #  ')
+        '8' = @('#####', '#   #', '#####', '#   #', '#####')
+        '9' = @('#####', '#   #', '#####', '    #', '#####')
+    }
+    $lines = New-Object string[] 5
+    $chars = $Pin.ToCharArray()
+    for ($row = 0; $row -lt 5; $row++) {
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($ch in $chars) {
+            $k = [string]$ch
+            if ($digits.ContainsKey($k)) {
+                $parts.Add($digits[$k][$row])
+            } else {
+                $parts.Add('     ')
+            }
+        }
+        $lines[$row] = ($parts -join '  ')
+    }
+    return $lines
+}
+
+function Format-JavisBoxCell {
+    param([string]$Text = "", [int]$Width = 33, [switch]$Center)
+    if ($null -eq $Text) { $Text = "" }
+    if ($Text.Length -gt $Width) {
+        if ($Width -gt 3) { $Text = $Text.Substring(0, $Width - 3) + "..." }
+        else { $Text = $Text.Substring(0, $Width) }
+    }
+    if ($Center.IsPresent) {
+        $padTotal = $Width - $Text.Length
+        $padLeft = [int][Math]::Floor($padTotal / 2)
+        return ((" " * $padLeft) + $Text).PadRight($Width)
+    }
+    return $Text.PadRight($Width)
+}
+
 function Invoke-DevicePairing {
     $backoffSec = 3
     while (-not $script:isExiting) {
@@ -1903,20 +1949,42 @@ function Invoke-DevicePairing {
 
         Show-JavisStartupProgress -Percent 100 -Step "Ready!"
         Show-JavisStartupProgress -Clear
-        Write-Host "======================================================================" -ForegroundColor DarkCyan
-        Write-Host "             BB_JAVIS ZERO-TRUST DEVICE PAIRING REQUIRED              " -ForegroundColor Yellow
-        Write-Host "======================================================================" -ForegroundColor DarkCyan
-        Write-Host "  -> Remote PIN   : " -NoNewline -ForegroundColor Gray
-        Write-Host "[ $code ]" -NoNewline -ForegroundColor Green
-        if ($copiedPin) { Write-Host "  (Copied to clipboard - just press Ctrl+V)" -ForegroundColor DarkGray } else { Write-Host "" }
-        Write-Host "  -> Machine Name : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor White
-        Write-Host "  -> Version      : v$($script:AgentVersion)" -ForegroundColor Gray
-        Write-Host "  -> Privilege    : $($script:PrivilegeLabel)" -ForegroundColor $(if ($script:IsAdmin) { "Cyan" } else { "Yellow" })
-        Write-Host "  -> Run on Dev   : send_remote_command.bat -Pair $code" -ForegroundColor Yellow
-        if ($IdleTimeoutMinutes -gt 0) {
-            Write-Host "  -> Auto-Close   : Idle timeout $IdleTimeoutMinutes min (temp mode)" -ForegroundColor Gray
+        $leftW = 33
+        $rightW = 34
+        $sep = "+" + ("-" * $leftW) + "+" + ("-" * $rightW) + "+"
+        $pinLines = Get-JavisBigPinLines -Pin $code
+        $pinBadge = if ($copiedPin) { "[ PIN: $code | Copied! ]" } else { "[ PIN: $code ]" }
+        $idleText = if ($IdleTimeoutMinutes -gt 0) { "$([int]$IdleTimeoutMinutes) min auto-close" } else { "Disabled" }
+        $hostLabel = if ($script:DeviceCustomName -and $script:DeviceCustomName -ne $env:COMPUTERNAME) { "$($script:DeviceCustomName) ($env:COMPUTERNAME)" } else { "$env:COMPUTERNAME" }
+        $privColor = if ($script:IsAdmin) { "Cyan" } else { "Yellow" }
+
+        $rows = @(
+            @{ L = "";            LC = "Green"; R = "  App  : BB_JAVIS v$($script:AgentVersion)"; RC = "White" },
+            @{ L = $pinLines[0];  LC = "Green"; R = "  Host : $hostLabel";                        RC = "White" },
+            @{ L = $pinLines[1];  LC = "Green"; R = "  Priv : $($script:PrivilegeLabel)";          RC = $privColor },
+            @{ L = $pinLines[2];  LC = "Green"; R = "  Idle : $idleText";                          RC = "Gray" },
+            @{ L = $pinLines[3];  LC = "Green"; R = "";                                            RC = "Gray" },
+            @{ L = $pinLines[4];  LC = "Green"; R = "  Run on Dev:";                               RC = "Yellow" },
+            @{ L = "";            LC = "Green"; R = "  send_remote_command.bat";                   RC = "White" },
+            @{ L = $pinBadge;     LC = "Cyan";  R = "    -Pair $code";                             RC = "Yellow" }
+        )
+
+        Write-Host $sep -ForegroundColor DarkCyan
+        Write-Host "|" -NoNewline -ForegroundColor DarkCyan
+        Write-Host (Format-JavisBoxCell -Text "REMOTE PAIRING PIN" -Width $leftW -Center) -NoNewline -ForegroundColor Yellow
+        Write-Host "|" -NoNewline -ForegroundColor DarkCyan
+        Write-Host (Format-JavisBoxCell -Text "  SYSTEM INFO" -Width $rightW) -NoNewline -ForegroundColor Yellow
+        Write-Host "|" -ForegroundColor DarkCyan
+        Write-Host $sep -ForegroundColor DarkCyan
+
+        foreach ($r in $rows) {
+            Write-Host "|" -NoNewline -ForegroundColor DarkCyan
+            Write-Host (Format-JavisBoxCell -Text $r.L -Width $leftW -Center) -NoNewline -ForegroundColor $r.LC
+            Write-Host "|" -NoNewline -ForegroundColor DarkCyan
+            Write-Host (Format-JavisBoxCell -Text $r.R -Width $rightW) -NoNewline -ForegroundColor $r.RC
+            Write-Host "|" -ForegroundColor DarkCyan
         }
-        Write-Host "======================================================================" -ForegroundColor DarkCyan
+        Write-Host $sep -ForegroundColor DarkCyan
         Update-JavisConsoleTitle -State "WAIT-PAIR"
 
         $expiredPin = $false
