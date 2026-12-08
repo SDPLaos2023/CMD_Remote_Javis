@@ -1599,6 +1599,7 @@ function Ensure-CloudflaredBinary {
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $null = Disable-JavisConsoleQuickEdit
 
+$script:AgentVersion = "2.5.0"
 $script:SelfProcess = [System.Diagnostics.Process]::GetCurrentProcess()
 $script:CpuCoreCount = [Math]::Max(1, [Environment]::ProcessorCount)
 $script:LastCpuSampleUtc = [DateTime]::UtcNow
@@ -1642,7 +1643,7 @@ function Update-JavisConsoleTitle {
         $hbStr = if ($script:LastHeartbeatUtc -and $script:LastHeartbeatUtc -gt [DateTime]::MinValue) { $script:LastHeartbeatUtc.ToLocalTime().ToString("HH:mm:ss") } else { "--:--:--" }
         $idleMin = if ($script:LastActivityUtc) { [int][Math]::Floor(([DateTime]::UtcNow - $script:LastActivityUtc).TotalMinutes) } else { 0 }
         $idleInfo = if ($IdleTimeoutMinutes -gt 0) { " | Idle: ${idleMin}m/$([int]$IdleTimeoutMinutes)m" } else { "" }
-        [Console]::Title = "BB_JAVIS [$State] PIN: $($script:DeviceId) | RAM: $($res.RamMb)MB CPU: $($res.CpuPct)% | HB: $hbStr$idleInfo"
+        [Console]::Title = "BB_JAVIS v$($script:AgentVersion) [$State] PIN: $($script:DeviceId) | RAM: $($res.RamMb)MB CPU: $($res.CpuPct)% | HB: $hbStr$idleInfo"
     } catch {}
 }
 $javisDataDir = Join-Path $env:ProgramData "BB_Javis"
@@ -1824,6 +1825,7 @@ function Invoke-DevicePairing {
                 hostname       = $env:COMPUTERNAME
                 custom_name    = $script:DeviceCustomName
                 device_pub_key = $script:DevicePubXml
+                agent_version  = $script:AgentVersion
             } | ConvertTo-Json -Compress
 
             $respRaw = $null
@@ -1871,6 +1873,7 @@ function Invoke-DevicePairing {
         Write-Host "[ $code ]" -NoNewline -ForegroundColor Green
         if ($copiedPin) { Write-Host "  (Copied to clipboard - just press Ctrl+V)" -ForegroundColor DarkGray } else { Write-Host "" }
         Write-Host "  -> Machine Name : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor White
+        Write-Host "  -> Version      : v$($script:AgentVersion)" -ForegroundColor Gray
         Write-Host "  -> Run on Dev   : send_remote_command.bat -Pair $code" -ForegroundColor Yellow
         if ($IdleTimeoutMinutes -gt 0) {
             Write-Host "  -> Auto-Close   : Idle timeout $IdleTimeoutMinutes min (temp mode)" -ForegroundColor Gray
@@ -1937,6 +1940,7 @@ function Update-DeviceHeartbeat {
                 device_pub_key = $script:DevicePubXml
                 service_mode   = $false
                 status         = $Status
+                agent_version  = $script:AgentVersion
                 last_heartbeat = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
                 tenant         = $script:TenantId
             } | ConvertTo-Json -Compress
@@ -2927,6 +2931,7 @@ Write-Host "====================================================================
 Write-Host "         BB_JAVIS ZERO-TRUST REMOTE AGENT (E2E + TUNNEL READY)        " -ForegroundColor Yellow
 Write-Host "======================================================================" -ForegroundColor DarkCyan
 Write-Host "  -> Remote PIN : [ $($script:DeviceId) ]" -ForegroundColor Green
+Write-Host "  -> Version    : v$($script:AgentVersion)" -ForegroundColor Gray
 Write-Host "  -> Host Alias : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor Cyan
 Write-Host "  -> Tenant     : $($script:TenantId)" -ForegroundColor White
 Write-Host "  -> Gateway    : $BaseUrl" -ForegroundColor Gray

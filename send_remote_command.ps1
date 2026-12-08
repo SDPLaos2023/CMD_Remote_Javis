@@ -28,6 +28,7 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
+$script:ControllerVersion = "2.5.0"
 
 try {
     $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1824,6 +1825,7 @@ function Get-RegisteredDevices {
         $devList.Add([PSCustomObject]@{
             DeviceId     = $id
             Status       = $(if ($isOnline) { "ONLINE" } else { "OFFLINE" })
+            Version      = $(if ($d.agent_version) { "v" + $d.agent_version.ToString().TrimStart('v') } else { "-" })
             IsOnline     = $isOnline
             Hostname     = $hostName
             CustomName   = $custom
@@ -1851,7 +1853,7 @@ if ($PurgeOffline.IsPresent) {
 
 if ($List.IsPresent -or $Mode -eq "List") {
     $devs = Get-RegisteredDevices
-    $devs | Format-Table @{Label="PIN";Expression={$_.DeviceId}}, Status, DisplayName, LocalIP, AgeSec -AutoSize
+    $devs | Format-Table @{Label="PIN";Expression={$_.DeviceId}}, Status, Version, DisplayName, LocalIP, AgeSec -AutoSize
     return
 }
 
