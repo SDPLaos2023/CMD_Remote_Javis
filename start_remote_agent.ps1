@@ -9,6 +9,30 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
+$script:AgentVersion = "2.5.1"
+
+function Show-JavisStartupProgress {
+    param(
+        [int]$Percent = 0,
+        [string]$Step = "",
+        [switch]$Clear
+    )
+    try {
+        if ($Clear.IsPresent) {
+            [Console]::Write("`r" + (" " * 76) + "`r")
+            return
+        }
+        $p = [Math]::Max(0, [Math]::Min(100, $Percent))
+        $filled = [int][Math]::Floor($p / 5)
+        $bar = ("#" * $filled) + ("-" * (20 - $filled))
+        $pctText = $p.ToString().PadLeft(3)
+        $line = "[$bar] $pctText% - $Step"
+        if ($line.Length -gt 75) { $line = $line.Substring(0, 75) }
+        [Console]::Write("`r" + $line.PadRight(76))
+    } catch {}
+}
+
+Show-JavisStartupProgress -Percent 10 -Step "Initializing BB_JAVIS v$($script:AgentVersion)..."
 
 try {
     $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -21,6 +45,8 @@ try {
     [System.Net.ServicePointManager]::Expect100Continue = $false
     [System.Net.ServicePointManager]::MaxServicePointIdleTime = 5000
 } catch {}
+
+Show-JavisStartupProgress -Percent 25 -Step "Loading security & console modules..."
 
 try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
@@ -1599,7 +1625,6 @@ function Ensure-CloudflaredBinary {
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $null = Disable-JavisConsoleQuickEdit
 
-$script:AgentVersion = "2.5.0"
 $script:SelfProcess = [System.Diagnostics.Process]::GetCurrentProcess()
 $script:CpuCoreCount = [Math]::Max(1, [Environment]::ProcessorCount)
 $script:LastCpuSampleUtc = [DateTime]::UtcNow
@@ -1800,6 +1825,7 @@ function New-Javis4DigitPin {
     return (1000 + ($val % 9000)).ToString()
 }
 
+Show-JavisStartupProgress -Percent 50 -Step "Generating RSA-2048 E2E keys..."
 $script:DeviceId = New-Javis4DigitPin
 $kp = New-JavisRsaKeyPair
 $script:DevicePrivXml = $kp.PrivateXml
@@ -1831,9 +1857,11 @@ function Invoke-DevicePairing {
             $respRaw = $null
             $respObj = $null
             try {
+                Show-JavisStartupProgress -Percent 85 -Step "Requesting 4-digit PIN from Gateway..."
                 $respRaw = Invoke-GatewayHttp -Uri ($BaseUrl + "pairing/request") -Method "POST" -Body $reqBody -TimeoutSec 15 -Key ""
                 $respObj = $respRaw | ConvertFrom-Json -ErrorAction SilentlyContinue
             } catch {
+                Show-JavisStartupProgress -Clear
                 Write-Host "[PAIRING] Network error requesting PIN ($($_.Exception.Message)). Retrying in ${backoffSec}s..." -ForegroundColor Yellow
                 Update-JavisConsoleTitle -State "RETRY-PAIR"
                 Start-Sleep -Seconds $backoffSec
@@ -1866,6 +1894,8 @@ function Invoke-DevicePairing {
         $copiedPin = $false
         try { Set-Clipboard -Value $code; $copiedPin = $true } catch {}
 
+        Show-JavisStartupProgress -Percent 100 -Step "Ready!"
+        Show-JavisStartupProgress -Clear
         Write-Host "======================================================================" -ForegroundColor DarkCyan
         Write-Host "             BB_JAVIS ZERO-TRUST DEVICE PAIRING REQUIRED              " -ForegroundColor Yellow
         Write-Host "======================================================================" -ForegroundColor DarkCyan
@@ -2304,6 +2334,7 @@ try {
     [Console]::add_CancelKeyPress([ConsoleCancelEventHandler]{ param($s, $e) & $cleanExitAction })
 } catch {}
 
+Show-JavisStartupProgress -Percent 70 -Step "Starting System Tray monitor..."
 Start-JavisNetworkMonitor
 Start-JavisTrayController
 Invoke-JavisTrimWorkingSet
@@ -2921,11 +2952,14 @@ function Invoke-JavisWebSocketLoop {
 
 Invoke-JavisTrimWorkingSet
 # Cold-start optimization: establish WebSocket Fast Lane before announcing ONLINE (3s cap, safe fallback)
+Show-JavisStartupProgress -Percent 90 -Step "Connecting WebSocket Fast Lane..."
 $script:InitialWs = Connect-JavisWebSocket -TimeoutMs 3000
 Update-DeviceHeartbeat -Status "online"
 if ($script:InitialWs) {
     Update-JavisConsoleTitle -State "WS-ONLINE"
 }
+Show-JavisStartupProgress -Percent 100 -Step "Ready!"
+Show-JavisStartupProgress -Clear
 
 Write-Host "======================================================================" -ForegroundColor DarkCyan
 Write-Host "         BB_JAVIS ZERO-TRUST REMOTE AGENT (E2E + TUNNEL READY)        " -ForegroundColor Yellow
