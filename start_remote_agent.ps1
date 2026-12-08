@@ -2073,6 +2073,7 @@ if ($IdleTimeoutMinutes -gt 0) {
 Write-Host "======================================================================" -ForegroundColor DarkCyan
 
 $script:lastProcessedJob = ""
+$script:FastPollUntilUtc = [DateTime]::MinValue
 
 function Invoke-PollPendingJobsOnce {
     try {
@@ -2082,16 +2083,22 @@ function Invoke-PollPendingJobsOnce {
             if ($jobs -is [System.Management.Automation.PSCustomObject]) {
                 foreach ($prop in $jobs.PSObject.Properties) {
                     if ($prop.Value -and $prop.Value.status -eq "pending" -and $prop.Value.envelope -and $prop.Name -ne $script:lastProcessedJob) {
-                        Execute-RemoteJob -JobId $prop.Name -JobDetails $prop.Value
-                        $script:lastProcessedJob = $prop.Name
+                        try {
+                            Execute-RemoteJob -JobId $prop.Name -JobDetails $prop.Value
+                            $script:lastProcessedJob = $prop.Name
+                        } catch {
+                            Write-Host "[WARN] Job $($prop.Name) error: $($_.Exception.Message)" -ForegroundColor Yellow
+                        }
+                        $script:FastPollUntilUtc = [DateTime]::UtcNow.AddSeconds(30)
                         Update-DeviceHeartbeat -Status "online"
                         Update-JavisConsoleTitle -State "ONLINE"
-                        break
+                        return $true
                     }
                 }
             }
         }
     } catch {}
+    return $false
 }
 
 try {
@@ -2103,6 +2110,23 @@ try {
             $script:restartRequested = $false
             [GC]::Collect()
         }
+
+        # Adaptive Fast-Poll window (30s after any completed job) for low-latency consecutive commands
+        while (-not $script:isExiting -and [DateTime]::UtcNow -lt $script:FastPollUntilUtc) {
+            Close-ExpiredTunnels
+            Invoke-IdleTimeoutShutdownIfExpired
+            if (([DateTime]::UtcNow - $script:LastHeartbeatUtc).TotalSeconds -ge 28) {
+                Update-DeviceHeartbeat -Status "online"
+            }
+            Update-JavisConsoleTitle -State "ONLINE"
+            if (Invoke-PollPendingJobsOnce) {
+                $script:FastPollUntilUtc = [DateTime]::UtcNow.AddSeconds(30)
+                Start-Sleep -Milliseconds 300
+                continue
+            }
+            Start-Sleep -Milliseconds 1000
+        }
+        if ($script:isExiting) { break }
 
         $sseWasStale = $false
         $request = $null
@@ -2130,7 +2154,9 @@ try {
             $reader = New-Object System.IO.StreamReader($stream, $utf8NoBom)
             $dataBuffer = [System.Text.StringBuilder]::new()
             $lastSseRxUtc = [DateTime]::UtcNow
-            $sseStaleSec = 75
+            $lastSafetyPollUtc = [DateTime]::UtcNow
+            $sseStaleSec = 45
+            $safetyPollSec = 12
 
             while (-not $script:isExiting) {
                 Close-ExpiredTunnels
@@ -2153,6 +2179,13 @@ try {
                         Update-DeviceHeartbeat -Status "online"
                     }
                     Update-JavisConsoleTitle -State "ONLINE"
+                    if (([DateTime]::UtcNow - $lastSafetyPollUtc).TotalSeconds -ge $safetyPollSec) {
+                        $lastSafetyPollUtc = [DateTime]::UtcNow
+                        if (Invoke-PollPendingJobsOnce) {
+                            try { $request.Abort() } catch {}
+                            break
+                        }
+                    }
                     if (([DateTime]::UtcNow - $lastSseRxUtc).TotalSeconds -ge $sseStaleSec) {
                         $sseWasStale = $true
                         try { $request.Abort() } catch {}
@@ -2202,6 +2235,7 @@ try {
                                 } catch {
                                     Write-Host "[WARN] Job $targetJobId error: $($_.Exception.Message)" -ForegroundColor Yellow
                                 }
+                                $script:FastPollUntilUtc = [DateTime]::UtcNow.AddSeconds(30)
                                 Update-DeviceHeartbeat -Status "online"
                                 Update-JavisConsoleTitle -State "ONLINE"
                                 break
@@ -2211,7 +2245,7 @@ try {
                 }
             }
             if ($sseWasStale -and -not $script:isExiting) {
-                Invoke-PollPendingJobsOnce
+                $null = Invoke-PollPendingJobsOnce
             }
         } catch {
             Close-ExpiredTunnels
@@ -2220,8 +2254,9 @@ try {
                 Update-DeviceHeartbeat -Status "online"
             }
             Update-JavisConsoleTitle -State "RECONNECT"
-            Invoke-PollPendingJobsOnce
-            Start-Sleep -Seconds $PollIntervalSec
+            if (-not (Invoke-PollPendingJobsOnce)) {
+                Start-Sleep -Seconds $PollIntervalSec
+            }
         } finally {
             if ($reader) { try { $reader.Dispose() } catch {} }
             if ($stream) { try { $stream.Dispose() } catch {} }
