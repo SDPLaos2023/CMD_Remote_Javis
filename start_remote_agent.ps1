@@ -1319,17 +1319,50 @@ function Ensure-CloudflaredBinary {
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $null = Disable-JavisConsoleQuickEdit
 
+$script:SelfProcess = [System.Diagnostics.Process]::GetCurrentProcess()
+$script:CpuCoreCount = [Math]::Max(1, [Environment]::ProcessorCount)
+$script:LastCpuSampleUtc = [DateTime]::UtcNow
+$script:LastCpuTimeSec = $script:SelfProcess.TotalProcessorTime.TotalSeconds
+$script:LastRamMb = [int][Math]::Round($script:SelfProcess.WorkingSet64 / 1MB)
+$script:LastCpuPct = 0.0
+
+function Get-JavisAgentResourceUsage {
+    try {
+        $now = [DateTime]::UtcNow
+        $elapsedSec = ($now - $script:LastCpuSampleUtc).TotalSeconds
+        if ($elapsedSec -ge 1.0) {
+            $script:SelfProcess.Refresh()
+            $cpuSec = $script:SelfProcess.TotalProcessorTime.TotalSeconds
+            $deltaCpu = $cpuSec - $script:LastCpuTimeSec
+            $rawPct = ($deltaCpu / ($elapsedSec * $script:CpuCoreCount)) * 100.0
+            if ($rawPct -lt 0.0) { $rawPct = 0.0 }
+            elseif ($rawPct -gt 100.0) { $rawPct = 100.0 }
+            $script:LastCpuPct = [Math]::Round($rawPct, 1)
+            $script:LastRamMb = [int][Math]::Round($script:SelfProcess.WorkingSet64 / 1MB)
+            $script:LastCpuSampleUtc = $now
+            $script:LastCpuTimeSec = $cpuSec
+        }
+    } catch {}
+    return @{
+        RamMb  = $script:LastRamMb
+        CpuPct = $script:LastCpuPct.ToString("0.0", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+}
+
 function Update-JavisConsoleTitle {
     param([string]$State = "ONLINE")
+    $res = Get-JavisAgentResourceUsage
     if ($script:TrayState) {
         $script:TrayState.DeviceId = $script:DeviceId
+        $script:TrayState.RamMb = $res.RamMb
+        $script:TrayState.CpuPct = $res.CpuPct
         if ($script:TrayState.ExitRequested) { $script:isExiting = $true }
     }
     try {
         $hbStr = if ($script:LastHeartbeatUtc -and $script:LastHeartbeatUtc -gt [DateTime]::MinValue) { $script:LastHeartbeatUtc.ToLocalTime().ToString("HH:mm:ss") } else { "--:--:--" }
         $idleMin = if ($script:LastActivityUtc) { [int][Math]::Floor(([DateTime]::UtcNow - $script:LastActivityUtc).TotalMinutes) } else { 0 }
         $idleInfo = if ($IdleTimeoutMinutes -gt 0) { " | Idle: ${idleMin}m/$([int]$IdleTimeoutMinutes)m" } else { "" }
-        [Console]::Title = "BB_JAVIS [PIN: $($script:DeviceId) | $State | HB: $hbStr$idleInfo]"
+        [Console]::Title = "BB_JAVIS [$State] PIN: $($script:DeviceId) | RAM: $($res.RamMb)MB CPU: $($res.CpuPct)% | HB: $hbStr$idleInfo"
     } catch {}
 }
 $javisDataDir = Join-Path $env:ProgramData "BB_Javis"
@@ -1670,6 +1703,8 @@ function Close-ExpiredTunnels {
 
 $script:TrayState = [hashtable]::Synchronized(@{
     DeviceId      = $script:DeviceId
+    RamMb         = $script:LastRamMb
+    CpuPct        = "0.0"
     StopRequested = $false
     ExitRequested = $false
     Runspace      = $null
@@ -1737,12 +1772,18 @@ public static class BBJavisWin32 {
                 }
 
                 $pin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "----" }
+                $ram = if ($null -ne $State.RamMb) { $State.RamMb.ToString() } else { "0" }
+                $cpu = if ($State.CpuPct) { $State.CpuPct.ToString() } else { "0.0" }
                 $script:lastPin = $pin
                 $script:isHidden = $false
 
+                $initTip = "BB_JAVIS [$pin] RAM:${ram}MB CPU:${cpu}%"
+                if ($initTip.Length -gt 63) { $initTip = $initTip.Substring(0, 63) }
+                $script:lastTip = $initTip
+
                 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
                 $notifyIcon.Icon = $appIcon
-                $notifyIcon.Text = "BB_JAVIS Remote [PIN: $pin]"
+                $notifyIcon.Text = $initTip
                 $notifyIcon.Visible = $false
 
                 $menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -1789,12 +1830,17 @@ public static class BBJavisWin32 {
                         return
                     }
                     $curPin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "----" }
+                    $curRam = if ($null -ne $State.RamMb) { $State.RamMb.ToString() } else { "0" }
+                    $curCpu = if ($State.CpuPct) { $State.CpuPct.ToString() } else { "0.0" }
                     if ($curPin -ne $script:lastPin) {
                         $script:lastPin = $curPin
-                        $tip = "BB_JAVIS Remote [PIN: $curPin]"
-                        if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-                        try { $notifyIcon.Text = $tip } catch {}
                         try { $miCopyPin.Text = "Copy PIN ($curPin)" } catch {}
+                    }
+                    $tip = "BB_JAVIS [$curPin] RAM:${curRam}MB CPU:${curCpu}%"
+                    if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+                    if ($tip -ne $script:lastTip) {
+                        $script:lastTip = $tip
+                        try { $notifyIcon.Text = $tip } catch {}
                     }
                     if (-not $script:isHidden) {
                         try {
@@ -2268,6 +2314,8 @@ Write-Host "  -> Remote PIN : [ $($script:DeviceId) ]" -ForegroundColor Green
 Write-Host "  -> Host Alias : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor Cyan
 Write-Host "  -> Tenant     : $($script:TenantId)" -ForegroundColor White
 Write-Host "  -> Gateway    : $BaseUrl" -ForegroundColor Gray
+$resNow = Get-JavisAgentResourceUsage
+Write-Host "  -> Agent Used : RAM ~$($resNow.RamMb) MB | CPU ~$($resNow.CpuPct)%" -ForegroundColor Gray
 if ($IdleTimeoutMinutes -gt 0) {
     Write-Host "  -> Auto-Close : Idle timeout $IdleTimeoutMinutes min (temp mode)" -ForegroundColor Gray
 }
