@@ -28,7 +28,7 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
-$script:ControllerVersion = "2.5.4"
+$script:ControllerVersion = "2.6.0"
 
 try {
     $OutputEncoding = [System.Text.Encoding]::UTF8

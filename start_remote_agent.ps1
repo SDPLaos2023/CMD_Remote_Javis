@@ -9,7 +9,7 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
-$script:AgentVersion = "2.5.4"
+$script:AgentVersion = "2.6.0"
 
 $script:IsAdmin = $false
 try {
@@ -1665,15 +1665,18 @@ function Get-JavisAgentResourceUsage {
 function Update-JavisConsoleTitle {
     param([string]$State = "ONLINE")
     $res = Get-JavisAgentResourceUsage
+    $idleMin = if ($script:LastActivityUtc) { [int][Math]::Floor(([DateTime]::UtcNow - $script:LastActivityUtc).TotalMinutes) } else { 0 }
     if ($script:TrayState) {
         $script:TrayState.DeviceId = $script:DeviceId
         $script:TrayState.RamMb = $res.RamMb
         $script:TrayState.CpuPct = $res.CpuPct
+        $script:TrayState.Status = $State
+        $script:TrayState.IdleMin = $idleMin
+        $script:TrayState.IdleMaxMin = [int]$IdleTimeoutMinutes
         if ($script:TrayState.ExitRequested) { $script:isExiting = $true }
     }
     try {
         $hbStr = if ($script:LastHeartbeatUtc -and $script:LastHeartbeatUtc -gt [DateTime]::MinValue) { $script:LastHeartbeatUtc.ToLocalTime().ToString("HH:mm:ss") } else { "--:--:--" }
-        $idleMin = if ($script:LastActivityUtc) { [int][Math]::Floor(([DateTime]::UtcNow - $script:LastActivityUtc).TotalMinutes) } else { 0 }
         $idleInfo = if ($IdleTimeoutMinutes -gt 0) { " | Idle: ${idleMin}m/$([int]$IdleTimeoutMinutes)m" } else { "" }
         [Console]::Title = "BB_JAVIS v$($script:AgentVersion) [$($script:PrivilegeLabel)] [$State] PIN: $($script:DeviceId) | RAM: $($res.RamMb)MB CPU: $($res.CpuPct)% | HB: $hbStr$idleInfo"
     } catch {}
@@ -1985,6 +1988,7 @@ function Invoke-DevicePairing {
             Write-Host "|" -ForegroundColor DarkCyan
         }
         Write-Host $sep -ForegroundColor DarkCyan
+        if ($script:TrayState) { $script:TrayState.ShowCardOnReady = $true }
         Update-JavisConsoleTitle -State "WAIT-PAIR"
 
         $expiredPin = $false
@@ -2092,14 +2096,21 @@ function Close-ExpiredTunnels {
 }
 
 $script:TrayState = [hashtable]::Synchronized(@{
-    DeviceId      = $script:DeviceId
-    RamMb         = $script:LastRamMb
-    CpuPct        = "0.0"
-    StopRequested = $false
-    ExitRequested = $false
-    Runspace      = $null
-    PowerShell    = $null
-    AsyncResult   = $null
+    Version         = $script:AgentVersion
+    Privilege       = $script:PrivilegeLabel
+    HostName        = $env:COMPUTERNAME
+    DeviceId        = $script:DeviceId
+    Status          = "STARTING"
+    RamMb           = $script:LastRamMb
+    CpuPct          = "0.0"
+    IdleMin         = 0
+    IdleMaxMin      = [int]$IdleTimeoutMinutes
+    ShowCardOnReady = $false
+    StopRequested   = $false
+    ExitRequested   = $false
+    Runspace        = $null
+    PowerShell      = $null
+    AsyncResult     = $null
 })
 
 function Ensure-JavisWin32Api {
@@ -2167,9 +2178,11 @@ function Start-JavisTrayController {
             $notifyIcon = $null
             $menu = $null
             $timer = $null
+            $form = $null
             $appIcon = $null
             $ownsIcon = $false
             try {
+                [System.Windows.Forms.Application]::EnableVisualStyles()
                 try {
                     $procPath = (Get-Process -Id $ParentPid -ErrorAction Stop).MainModule.FileName
                     if ($procPath -and (Test-Path $procPath)) {
@@ -2184,49 +2197,209 @@ function Start-JavisTrayController {
                 $pin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "----" }
                 $ram = if ($null -ne $State.RamMb) { $State.RamMb.ToString() } else { "0" }
                 $cpu = if ($State.CpuPct) { $State.CpuPct.ToString() } else { "0.0" }
+                $ver = if ($State.Version) { $State.Version.ToString() } else { "2.6.0" }
+                $priv = if ($State.Privilege) { $State.Privilege.ToString() } else { "USER" }
+                $hName = if ($State.HostName) { $State.HostName.ToString() } else { "" }
                 $script:lastPin = $pin
-                $script:isHidden = $false
+                $script:isConsoleHidden = $false
+                $script:cardShownOnce = $false
+                $script:copyResetUtc = [DateTime]::MinValue
+                $script:tickCounter = 0
 
                 $initTip = "BB_JAVIS [$pin] RAM:${ram}MB CPU:${cpu}%"
                 if ($initTip.Length -gt 63) { $initTip = $initTip.Substring(0, 63) }
                 $script:lastTip = $initTip
 
+                # Dark Modern Status Card (420 x 275 px, AnyDesk-style Big PIN)
+                $bgDark = [System.Drawing.Color]::FromArgb(24, 26, 32)
+                $bgHeader = [System.Drawing.Color]::FromArgb(32, 35, 44)
+                $bgFooter = [System.Drawing.Color]::FromArgb(17, 19, 24)
+                $colGreen = [System.Drawing.Color]::FromArgb(34, 197, 94)
+                $colGreenBtn = [System.Drawing.Color]::FromArgb(22, 163, 74)
+                $colGrayBtn = [System.Drawing.Color]::FromArgb(43, 48, 59)
+                $colMuted = [System.Drawing.Color]::FromArgb(156, 163, 175)
+                $colAmber = [System.Drawing.Color]::FromArgb(245, 158, 11)
+                $colOrange = [System.Drawing.Color]::FromArgb(251, 146, 60)
+                $colCyan = [System.Drawing.Color]::FromArgb(56, 189, 248)
+
+                $form = New-Object System.Windows.Forms.Form
+                $form.Text = "BB_JAVIS v$ver"
+                $form.ClientSize = New-Object System.Drawing.Size(420, 275)
+                $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedSingle
+                $form.MaximizeBox = $false
+                $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+                $form.BackColor = $bgDark
+                $form.ForeColor = [System.Drawing.Color]::White
+                $form.Icon = $appIcon
+                $form.ShowInTaskbar = $true
+
+                $pnlHeader = New-Object System.Windows.Forms.Panel
+                $pnlHeader.Dock = [System.Windows.Forms.DockStyle]::Top
+                $pnlHeader.Height = 40
+                $pnlHeader.BackColor = $bgHeader
+                $form.Controls.Add($pnlHeader)
+
+                $lblHeaderLeft = New-Object System.Windows.Forms.Label
+                $lblHeaderLeft.Text = "BB_JAVIS v$ver  [$priv]"
+                $lblHeaderLeft.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+                $lblHeaderLeft.ForeColor = if ($priv -eq "ADMIN") { $colCyan } else { $colAmber }
+                $lblHeaderLeft.AutoSize = $false
+                $lblHeaderLeft.SetBounds(14, 10, 220, 22)
+                $pnlHeader.Controls.Add($lblHeaderLeft)
+
+                $lblHeaderHost = New-Object System.Windows.Forms.Label
+                $lblHeaderHost.Text = $hName
+                $lblHeaderHost.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Regular)
+                $lblHeaderHost.ForeColor = $colMuted
+                $lblHeaderHost.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+                $lblHeaderHost.AutoSize = $false
+                $lblHeaderHost.SetBounds(235, 10, 171, 22)
+                $pnlHeader.Controls.Add($lblHeaderHost)
+
+                $lblPinTitle = New-Object System.Windows.Forms.Label
+                $lblPinTitle.Text = "REMOTE PAIRING PIN"
+                $lblPinTitle.Font = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
+                $lblPinTitle.ForeColor = $colMuted
+                $lblPinTitle.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+                $lblPinTitle.AutoSize = $false
+                $lblPinTitle.SetBounds(16, 52, 388, 18)
+                $form.Controls.Add($lblPinTitle)
+
+                $lblPin = New-Object System.Windows.Forms.Label
+                $lblPin.Text = ($pin.ToCharArray() -join "  ")
+                $lblPin.Font = New-Object System.Drawing.Font("Segoe UI", 56, [System.Drawing.FontStyle]::Bold)
+                $lblPin.ForeColor = $colGreen
+                $lblPin.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+                $lblPin.AutoSize = $false
+                $lblPin.SetBounds(10, 70, 400, 100)
+                $form.Controls.Add($lblPin)
+
+                $btnCopy = New-Object System.Windows.Forms.Button
+                $btnCopy.Text = "Copy PIN"
+                $btnCopy.Font = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+                $btnCopy.ForeColor = [System.Drawing.Color]::White
+                $btnCopy.BackColor = $colGreenBtn
+                $btnCopy.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+                $btnCopy.FlatAppearance.BorderSize = 0
+                $btnCopy.Cursor = [System.Windows.Forms.Cursors]::Hand
+                $btnCopy.SetBounds(22, 182, 180, 38)
+                $form.Controls.Add($btnCopy)
+
+                $btnTray = New-Object System.Windows.Forms.Button
+                $btnTray.Text = "Minimize to Tray"
+                $btnTray.Font = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Regular)
+                $btnTray.ForeColor = [System.Drawing.Color]::White
+                $btnTray.BackColor = $colGrayBtn
+                $btnTray.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+                $btnTray.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(63, 70, 84)
+                $btnTray.FlatAppearance.BorderSize = 1
+                $btnTray.Cursor = [System.Windows.Forms.Cursors]::Hand
+                $btnTray.SetBounds(218, 182, 180, 38)
+                $form.Controls.Add($btnTray)
+
+                $pnlFooter = New-Object System.Windows.Forms.Panel
+                $pnlFooter.Dock = [System.Windows.Forms.DockStyle]::Bottom
+                $pnlFooter.Height = 34
+                $pnlFooter.BackColor = $bgFooter
+                $form.Controls.Add($pnlFooter)
+
+                $lblStatus = New-Object System.Windows.Forms.Label
+                $lblStatus.Text = "WAIT-PAIR"
+                $lblStatus.Font = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
+                $lblStatus.ForeColor = $colAmber
+                $lblStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+                $lblStatus.AutoSize = $false
+                $lblStatus.SetBounds(12, 6, 110, 22)
+                $pnlFooter.Controls.Add($lblStatus)
+
+                $lblMetrics = New-Object System.Windows.Forms.Label
+                $lblMetrics.Text = "RAM: ${ram}MB | CPU: ${cpu}% | Idle: 0m/$($State.IdleMaxMin)m"
+                $lblMetrics.Font = New-Object System.Drawing.Font("Consolas", 8, [System.Drawing.FontStyle]::Regular)
+                $lblMetrics.ForeColor = $colMuted
+                $lblMetrics.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+                $lblMetrics.AutoSize = $false
+                $lblMetrics.SetBounds(124, 6, 284, 22)
+                $pnlFooter.Controls.Add($lblMetrics)
+
                 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
                 $notifyIcon.Icon = $appIcon
                 $notifyIcon.Text = $initTip
-                $notifyIcon.Visible = $false
+                $notifyIcon.Visible = $true
 
                 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-                $miShow = $menu.Items.Add("Show Window")
+                $miShowCard = $menu.Items.Add("Show Card")
+                $miShowConsole = $menu.Items.Add("Show Console")
                 $miCopyPin = $menu.Items.Add("Copy PIN ($pin)")
                 $null = $menu.Items.Add("-")
-                $miExit = $menu.Items.Add("Exit")
+                $miExit = $menu.Items.Add("Exit Agent")
                 $notifyIcon.ContextMenuStrip = $menu
 
-                $restoreAction = {
+                $showCardAction = {
+                    try {
+                        $form.Show()
+                        $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+                        $form.Activate()
+                        $form.BringToFront()
+                    } catch {}
+                }
+
+                $showConsoleAction = {
                     try {
                         [void][BBJavisWin32]::ShowWindow($Hwnd, 9)
                         [void][BBJavisWin32]::SetForegroundWindow($Hwnd)
                     } catch {}
-                    try { $notifyIcon.Visible = $false } catch {}
-                    $script:isHidden = $false
+                    $script:isConsoleHidden = $false
                 }
 
-                $notifyIcon.add_DoubleClick($restoreAction)
-                $miShow.add_Click($restoreAction)
-                $miCopyPin.add_Click({
+                $minimizeAllToTray = {
+                    try { $form.Hide() } catch {}
+                    try {
+                        [void][BBJavisWin32]::ShowWindow($Hwnd, 0)
+                        $script:isConsoleHidden = $true
+                    } catch {}
+                    try { $notifyIcon.Visible = $true } catch {}
+                }
+
+                $copyPinAction = {
                     try {
                         $curPin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "" }
                         if ($curPin) {
                             [System.Windows.Forms.Clipboard]::SetText($curPin)
+                            $btnCopy.Text = "Copied!"
+                            $script:copyResetUtc = [DateTime]::UtcNow.AddMilliseconds(1500)
                         }
                     } catch {}
+                }
+
+                $btnCopy.add_Click($copyPinAction)
+                $btnTray.add_Click($minimizeAllToTray)
+                $notifyIcon.add_DoubleClick($showCardAction)
+                $miShowCard.add_Click($showCardAction)
+                $miShowConsole.add_Click($showConsoleAction)
+                $miCopyPin.add_Click($copyPinAction)
+
+                $form.add_FormClosing({
+                    param($s, $e)
+                    if (-not $State.StopRequested) {
+                        $e.Cancel = $true
+                        try { $form.Hide() } catch {}
+                        try { $notifyIcon.Visible = $true } catch {}
+                    }
                 })
+                $form.add_Resize({
+                    if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+                        $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+                        try { $form.Hide() } catch {}
+                        try { $notifyIcon.Visible = $true } catch {}
+                    }
+                })
+
                 $miExit.add_Click({
                     $State.ExitRequested = $true
                     $State.StopRequested = $true
                     try { if ($timer) { $timer.Stop() } } catch {}
                     try { $notifyIcon.Visible = $false } catch {}
+                    try { if ($form) { $form.Close() } } catch {}
                     try { [System.Windows.Forms.Application]::ExitThread() } catch {}
                 })
 
@@ -2236,28 +2409,54 @@ function Start-JavisTrayController {
                     if ($State.StopRequested) {
                         try { $timer.Stop() } catch {}
                         try { $notifyIcon.Visible = $false } catch {}
+                        try { if ($form) { $form.Close() } } catch {}
                         try { [System.Windows.Forms.Application]::ExitThread() } catch {}
                         return
                     }
+                    $script:tickCounter++
+                    if (-not $script:cardShownOnce -and $State.ShowCardOnReady) {
+                        $script:cardShownOnce = $true
+                        & $showCardAction
+                    }
+                    if ($script:copyResetUtc -gt [DateTime]::MinValue -and [DateTime]::UtcNow -ge $script:copyResetUtc) {
+                        $script:copyResetUtc = [DateTime]::MinValue
+                        try { $btnCopy.Text = "Copy PIN" } catch {}
+                    }
                     $curPin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "----" }
-                    $curRam = if ($null -ne $State.RamMb) { $State.RamMb.ToString() } else { "0" }
-                    $curCpu = if ($State.CpuPct) { $State.CpuPct.ToString() } else { "0.0" }
                     if ($curPin -ne $script:lastPin) {
                         $script:lastPin = $curPin
                         try { $miCopyPin.Text = "Copy PIN ($curPin)" } catch {}
+                        try { $lblPin.Text = ($curPin.ToCharArray() -join "  ") } catch {}
                     }
-                    $tip = "BB_JAVIS [$curPin] RAM:${curRam}MB CPU:${curCpu}%"
-                    if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-                    if ($tip -ne $script:lastTip) {
-                        $script:lastTip = $tip
-                        try { $notifyIcon.Text = $tip } catch {}
+                    if (($script:tickCounter % 5) -eq 0 -or $script:tickCounter -eq 1) {
+                        $curRam = if ($null -ne $State.RamMb) { $State.RamMb.ToString() } else { "0" }
+                        $curCpu = if ($State.CpuPct) { $State.CpuPct.ToString() } else { "0.0" }
+                        $curSt = if ($State.Status) { $State.Status.ToString() } else { "WAIT-PAIR" }
+                        $idleM = if ($null -ne $State.IdleMin) { $State.IdleMin.ToString() } else { "0" }
+                        $idleMax = if ($null -ne $State.IdleMaxMin) { [int]$State.IdleMaxMin } else { 0 }
+                        $idlePart = if ($idleMax -gt 0) { " | Idle: ${idleM}m/${idleMax}m" } else { "" }
+
+                        $tip = "BB_JAVIS [$curPin] RAM:${curRam}MB CPU:${curCpu}%"
+                        if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+                        if ($tip -ne $script:lastTip) {
+                            $script:lastTip = $tip
+                            try { $notifyIcon.Text = $tip } catch {}
+                        }
+                        try {
+                            $lblStatus.Text = $curSt
+                            if ($curSt -like "*ONLINE*") { $lblStatus.ForeColor = $colGreen }
+                            elseif ($curSt -like "*RUNNING*") { $lblStatus.ForeColor = $colCyan }
+                            elseif ($curSt -like "*RECONNECT*" -or $curSt -like "*RETRY*") { $lblStatus.ForeColor = $colOrange }
+                            else { $lblStatus.ForeColor = $colAmber }
+                            $lblMetrics.Text = "RAM: ${curRam}MB | CPU: ${curCpu}%$idlePart"
+                        } catch {}
                     }
-                    if (-not $script:isHidden) {
+                    if (-not $script:isConsoleHidden) {
                         try {
                             if ([BBJavisWin32]::IsIconic($Hwnd)) {
                                 [void][BBJavisWin32]::ShowWindow($Hwnd, 0)
                                 $notifyIcon.Visible = $true
-                                $script:isHidden = $true
+                                $script:isConsoleHidden = $true
                             }
                         } catch {}
                     }
@@ -2267,6 +2466,7 @@ function Start-JavisTrayController {
             } catch {
             } finally {
                 if ($timer) { try { $timer.Stop(); $timer.Dispose() } catch {} }
+                if ($form) { try { $form.Close(); $form.Dispose() } catch {} }
                 if ($notifyIcon) { try { $notifyIcon.Visible = $false; $notifyIcon.Dispose() } catch {} }
                 if ($menu) { try { $menu.Dispose() } catch {} }
                 if ($ownsIcon -and $appIcon) { try { $appIcon.Dispose() } catch {} }
