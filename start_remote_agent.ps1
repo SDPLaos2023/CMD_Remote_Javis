@@ -836,6 +836,250 @@ function Invoke-JavisPowerShellWithTimeout {
     }
 }
 
+function Protect-JavisFileStream {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestPath
+    )
+    if (-not (Test-Path -LiteralPath $SourcePath)) { throw "Source file not found: $SourcePath" }
+    $aesKey = New-JavisRandomBytes -Length 32
+    $iv = New-JavisRandomBytes -Length 16
+    $aes = New-Object System.Security.Cryptography.AesManaged
+    $aes.KeySize = 256
+    $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+    $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+    $aes.Key = $aesKey
+    $aes.IV = $iv
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $inFs = $null
+    $outFs = $null
+    $enc = $null
+    $cs = $null
+    [long]$plainLen = 0
+    try {
+        $inFs = New-Object System.IO.FileStream($SourcePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        $outFs = New-Object System.IO.FileStream($DestPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $enc = $aes.CreateEncryptor()
+        $cs = New-Object System.Security.Cryptography.CryptoStream($outFs, $enc, [System.Security.Cryptography.CryptoStreamMode]::Write)
+        $buf = New-Object byte[] 65536
+        while (($read = $inFs.Read($buf, 0, $buf.Length)) -gt 0) {
+            $null = $sha.TransformBlock($buf, 0, $read, $buf, 0)
+            $cs.Write($buf, 0, $read)
+            $plainLen += $read
+        }
+        $null = $sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        $cs.FlushFinalBlock()
+        $shaHex = (($sha.Hash | ForEach-Object { $_.ToString("x2") }) -join "")
+    } finally {
+        if ($cs) { try { $cs.Dispose() } catch {} }
+        if ($enc) { try { $enc.Dispose() } catch {} }
+        if ($outFs) { try { $outFs.Dispose() } catch {} }
+        if ($inFs) { try { $inFs.Dispose() } catch {} }
+        try { $sha.Dispose() } catch {}
+        try { $aes.Dispose() } catch {}
+    }
+
+    $cipherLen = (Get-Item -LiteralPath $DestPath).Length
+    return @{
+        aes_key_b64 = [Convert]::ToBase64String($aesKey)
+        iv_b64      = [Convert]::ToBase64String($iv)
+        sha256      = $shaHex
+        plain_size  = $plainLen
+        cipher_size = $cipherLen
+    }
+}
+
+function Unprotect-JavisFileStream {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestPath,
+        [Parameter(Mandatory = $true)][string]$AesKeyBase64,
+        [Parameter(Mandatory = $true)][string]$IvBase64,
+        [string]$ExpectedSha256 = ""
+    )
+    if (-not (Test-Path -LiteralPath $SourcePath)) { throw "Encrypted file not found: $SourcePath" }
+    $destDir = Split-Path -Parent $DestPath
+    if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
+        $null = New-Item -ItemType Directory -Path $destDir -Force
+    }
+
+    $aes = New-Object System.Security.Cryptography.AesManaged
+    $aes.KeySize = 256
+    $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+    $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+    $aes.Key = [Convert]::FromBase64String($AesKeyBase64)
+    $aes.IV = [Convert]::FromBase64String($IvBase64)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $inFs = $null
+    $outFs = $null
+    $dec = $null
+    $cs = $null
+    [long]$plainLen = 0
+    $shaHex = ""
+    try {
+        $inFs = New-Object System.IO.FileStream($SourcePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        $outFs = New-Object System.IO.FileStream($DestPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $dec = $aes.CreateDecryptor()
+        $cs = New-Object System.Security.Cryptography.CryptoStream($inFs, $dec, [System.Security.Cryptography.CryptoStreamMode]::Read)
+        $buf = New-Object byte[] 65536
+        while (($read = $cs.Read($buf, 0, $buf.Length)) -gt 0) {
+            $null = $sha.TransformBlock($buf, 0, $read, $buf, 0)
+            $outFs.Write($buf, 0, $read)
+            $plainLen += $read
+        }
+        $null = $sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        $outFs.Flush()
+        $shaHex = (($sha.Hash | ForEach-Object { $_.ToString("x2") }) -join "")
+    } finally {
+        if ($cs) { try { $cs.Dispose() } catch {} }
+        if ($dec) { try { $dec.Dispose() } catch {} }
+        if ($outFs) { try { $outFs.Dispose() } catch {} }
+        if ($inFs) { try { $inFs.Dispose() } catch {} }
+        try { $sha.Dispose() } catch {}
+        try { $aes.Dispose() } catch {}
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256) -and ($shaHex.ToLowerInvariant() -ne $ExpectedSha256.Trim().ToLowerInvariant())) {
+        try { Remove-Item -LiteralPath $DestPath -Force -ErrorAction SilentlyContinue } catch {}
+        throw "SHA-256 verification failed (expected $ExpectedSha256, got $shaHex)"
+    }
+
+    return @{
+        sha256     = $shaHex
+        plain_size = $plainLen
+    }
+}
+
+function Send-JavisR2BlobStream {
+    param(
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][string]$ApiKey,
+        [Parameter(Mandatory = $true)][string]$TransferId,
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [int]$TimeoutSec = 300
+    )
+    $uri = $BaseUrl.TrimEnd('/') + "/r2/blob/" + $TransferId
+    $fileLen = (Get-Item -LiteralPath $FilePath).Length
+    $req = [System.Net.HttpWebRequest]::Create($uri)
+    $req.Method = "PUT"
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $req.AllowWriteStreamBuffering = $false
+    $req.SendChunked = $false
+    $req.KeepAlive = $false
+    $req.ContentType = "application/octet-stream"
+    $req.ContentLength = $fileLen
+    $req.Headers["X-Javis-Key"] = $ApiKey
+
+    $inFs = $null
+    $reqStream = $null
+    $resp = $null
+    try {
+        $reqStream = $req.GetRequestStream()
+        $inFs = New-Object System.IO.FileStream($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        $buf = New-Object byte[] 65536
+        while (($read = $inFs.Read($buf, 0, $buf.Length)) -gt 0) {
+            $reqStream.Write($buf, 0, $read)
+        }
+        $reqStream.Close()
+        $reqStream = $null
+        $inFs.Dispose()
+        $inFs = $null
+
+        $resp = $req.GetResponse()
+        $code = [int]$resp.StatusCode
+        $resp.Close()
+        $resp = $null
+        return @{ ok = ($code -ge 200 -and $code -lt 300); status_code = $code; error = "" }
+    } catch [System.Net.WebException] {
+        $code = 0
+        if ($_.Exception.Response) {
+            try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+            try { $_.Exception.Response.Close() } catch {}
+        }
+        return @{ ok = $false; status_code = $code; error = $_.Exception.Message }
+    } catch {
+        return @{ ok = $false; status_code = 0; error = $_.Exception.Message }
+    } finally {
+        if ($inFs) { try { $inFs.Dispose() } catch {} }
+        if ($reqStream) { try { $reqStream.Dispose() } catch {} }
+        if ($resp) { try { $resp.Close() } catch {} }
+    }
+}
+
+function Receive-JavisR2BlobStream {
+    param(
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][string]$ApiKey,
+        [Parameter(Mandatory = $true)][string]$TransferId,
+        [Parameter(Mandatory = $true)][string]$DestPath,
+        [int]$TimeoutSec = 300
+    )
+    $uri = $BaseUrl.TrimEnd('/') + "/r2/blob/" + $TransferId
+    $req = [System.Net.HttpWebRequest]::Create($uri)
+    $req.Method = "GET"
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $req.KeepAlive = $false
+    $req.Headers["X-Javis-Key"] = $ApiKey
+
+    $resp = $null
+    $respStream = $null
+    $outFs = $null
+    [long]$written = 0
+    try {
+        $resp = $req.GetResponse()
+        $code = [int]$resp.StatusCode
+        $respStream = $resp.GetResponseStream()
+        $outFs = New-Object System.IO.FileStream($DestPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buf = New-Object byte[] 65536
+        while (($read = $respStream.Read($buf, 0, $buf.Length)) -gt 0) {
+            $outFs.Write($buf, 0, $read)
+            $written += $read
+        }
+        $outFs.Flush()
+        return @{ ok = ($code -ge 200 -and $code -lt 300); status_code = $code; size = $written; error = "" }
+    } catch [System.Net.WebException] {
+        $code = 0
+        if ($_.Exception.Response) {
+            try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+            try { $_.Exception.Response.Close() } catch {}
+        }
+        return @{ ok = $false; status_code = $code; size = $written; error = $_.Exception.Message }
+    } catch {
+        return @{ ok = $false; status_code = 0; size = $written; error = $_.Exception.Message }
+    } finally {
+        if ($outFs) { try { $outFs.Dispose() } catch {} }
+        if ($respStream) { try { $respStream.Dispose() } catch {} }
+        if ($resp) { try { $resp.Close() } catch {} }
+    }
+}
+
+function Remove-JavisR2Blob {
+    param(
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][string]$ApiKey,
+        [Parameter(Mandatory = $true)][string]$TransferId,
+        [int]$TimeoutSec = 15
+    )
+    $uri = $BaseUrl.TrimEnd('/') + "/r2/blob/" + $TransferId
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($uri)
+        $req.Method = "DELETE"
+        $req.Timeout = $TimeoutSec * 1000
+        $req.ReadWriteTimeout = $TimeoutSec * 1000
+        $req.KeepAlive = $false
+        $req.Headers["X-Javis-Key"] = $ApiKey
+        $resp = $req.GetResponse()
+        $resp.Close()
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 # BB_JAVIS Native WebSocket-to-TCP Tunnel Library (Pure ASCII, PowerShell 5.1 / .NET 4.5+)
 
 function Get-JavisCscPath {
@@ -2266,19 +2510,65 @@ function Execute-RemoteJob {
         }
         elseif ($mode -eq "Download") {
             $rp = $payload.remote_path.ToString()
-            if (-not (Test-Path $rp)) { throw "Remote path not found: $rp" }
-            $bytes = [System.IO.File]::ReadAllBytes($rp)
-            $resData.file_name = [System.IO.Path]::GetFileName($rp)
-            $resData.file_data = [Convert]::ToBase64String($bytes)
-            $resData.stdout = "Downloaded $($bytes.Length) bytes."
+            if (-not (Test-Path -LiteralPath $rp)) { throw "Remote path not found: $rp" }
+            $fi = Get-Item -LiteralPath $rp
+            $resData.file_name = $fi.Name
+            $r2ThresholdBytes = 409600
+            $inlineMaxBytes = 15728640
+            $useInline = $true
+
+            if ($fi.Length -gt $r2ThresholdBytes -and $payload.supports_r2) {
+                $tmpEnc = Join-Path $env:TEMP ("bbj_ag_dl_" + [Guid]::NewGuid().ToString("N") + ".enc")
+                $transferId = "tr-" + [Guid]::NewGuid().ToString("N")
+                try {
+                    $encMeta = Protect-JavisFileStream -SourcePath $rp -DestPath $tmpEnc
+                    $putRes = Send-JavisR2BlobStream -BaseUrl $BaseUrl -ApiKey $script:DeviceToken -TransferId $transferId -FilePath $tmpEnc -TimeoutSec 300
+                    if ($putRes.ok) {
+                        $resData.transfer_mode = "r2"
+                        $resData.transfer_id = $transferId
+                        $resData.aes_key_b64 = $encMeta.aes_key_b64
+                        $resData.iv_b64 = $encMeta.iv_b64
+                        $resData.sha256 = $encMeta.sha256
+                        $resData.plain_size = $encMeta.plain_size
+                        $resData.stdout = "Prepared $($encMeta.plain_size) bytes via R2 E2E Stream ($transferId)."
+                        $useInline = $false
+                    } elseif ($fi.Length -gt $inlineMaxBytes) {
+                        throw "R2 blob upload failed (HTTP $($putRes.status_code)): $($putRes.error). File exceeds inline fallback limit ($inlineMaxBytes bytes)."
+                    }
+                } finally {
+                    if (Test-Path -LiteralPath $tmpEnc) { Remove-Item -LiteralPath $tmpEnc -Force -ErrorAction SilentlyContinue }
+                }
+            }
+
+            if ($useInline) {
+                $bytes = [System.IO.File]::ReadAllBytes($rp)
+                $resData.file_data = [Convert]::ToBase64String($bytes)
+                $resData.stdout = "Downloaded $($bytes.Length) bytes."
+            }
         }
         elseif ($mode -eq "Upload") {
             $rp = $payload.remote_path.ToString()
             $dir = Split-Path -Parent $rp
             if ($dir -and -not (Test-Path $dir)) { $null = New-Item -ItemType Directory -Path $dir -Force }
-            $bytes = [Convert]::FromBase64String($payload.file_data.ToString())
-            [System.IO.File]::WriteAllBytes($rp, $bytes)
-            $resData.stdout = "Uploaded $($bytes.Length) bytes to $rp."
+            if ($payload.transfer_mode -eq "r2" -and $payload.transfer_id) {
+                $transferId = $payload.transfer_id.ToString()
+                $tmpEnc = Join-Path $env:TEMP ("bbj_ag_up_" + [Guid]::NewGuid().ToString("N") + ".enc")
+                try {
+                    $getRes = Receive-JavisR2BlobStream -BaseUrl $BaseUrl -ApiKey $script:DeviceToken -TransferId $transferId -DestPath $tmpEnc -TimeoutSec 300
+                    if (-not $getRes.ok) {
+                        throw "Failed to download R2 blob '$transferId' (HTTP $($getRes.status_code)): $($getRes.error)"
+                    }
+                    $decMeta = Unprotect-JavisFileStream -SourcePath $tmpEnc -DestPath $rp -AesKeyBase64 $payload.aes_key_b64.ToString() -IvBase64 $payload.iv_b64.ToString() -ExpectedSha256 $payload.sha256.ToString()
+                    $resData.stdout = "Uploaded $($decMeta.plain_size) bytes to $rp via R2 E2E Stream (SHA-256 verified)."
+                } finally {
+                    if (Test-Path -LiteralPath $tmpEnc) { Remove-Item -LiteralPath $tmpEnc -Force -ErrorAction SilentlyContinue }
+                    $null = Remove-JavisR2Blob -BaseUrl $BaseUrl -ApiKey $script:DeviceToken -TransferId $transferId
+                }
+            } else {
+                $bytes = [Convert]::FromBase64String($payload.file_data.ToString())
+                [System.IO.File]::WriteAllBytes($rp, $bytes)
+                $resData.stdout = "Uploaded $($bytes.Length) bytes to $rp."
+            }
         }
         else {
             # PowerShell Mode (Async Runspace execution with hard timeout + live heartbeat)
