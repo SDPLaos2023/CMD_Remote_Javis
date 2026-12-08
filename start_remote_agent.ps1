@@ -5,11 +5,47 @@ param (
     [string]$DbProfileName = "",
     [string]$DbConnectionString = "",
     [int]$PollIntervalSec = 3,
-    [double]$IdleTimeoutMinutes = 300
+    [double]$IdleTimeoutMinutes = 300,
+    [switch]$NoElevate
 )
 
 $ErrorActionPreference = "Stop"
-$script:AgentVersion = "2.5.1"
+$script:AgentVersion = "2.5.2"
+
+$script:IsAdmin = $false
+try {
+    $wp = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    $script:IsAdmin = $wp.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch {}
+$script:PrivilegeLabel = if ($script:IsAdmin) { "ADMIN" } else { "USER" }
+
+if (-not $script:IsAdmin -and -not $NoElevate.IsPresent -and $env:JAVIS_NO_ELEVATE -ne "1" -and [Environment]::UserInteractive) {
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+            $elevArgs = [System.Collections.Generic.List[string]]::new()
+            $elevArgs.Add("-NoProfile")
+            $elevArgs.Add("-ExecutionPolicy")
+            $elevArgs.Add("Bypass")
+            $elevArgs.Add("-File")
+            $elevArgs.Add("`"$PSCommandPath`"")
+            $elevArgs.Add("-NoElevate")
+            if (-not [string]::IsNullOrWhiteSpace($GatewayUrl)) { $elevArgs.Add("-GatewayUrl"); $elevArgs.Add("`"$GatewayUrl`"") }
+            if (-not [string]::IsNullOrWhiteSpace($DeviceName)) { $elevArgs.Add("-DeviceName"); $elevArgs.Add("`"$DeviceName`"") }
+            if ($ConfigureDbProfile.IsPresent) { $elevArgs.Add("-ConfigureDbProfile") }
+            if (-not [string]::IsNullOrWhiteSpace($DbProfileName)) { $elevArgs.Add("-DbProfileName"); $elevArgs.Add("`"$DbProfileName`"") }
+            if (-not [string]::IsNullOrWhiteSpace($DbConnectionString)) { $elevArgs.Add("-DbConnectionString"); $elevArgs.Add("`"$DbConnectionString`"") }
+            if ($PSBoundParameters.ContainsKey("PollIntervalSec")) { $elevArgs.Add("-PollIntervalSec"); $elevArgs.Add("$PollIntervalSec") }
+            if ($PSBoundParameters.ContainsKey("IdleTimeoutMinutes")) { $elevArgs.Add("-IdleTimeoutMinutes"); $elevArgs.Add("$IdleTimeoutMinutes") }
+            Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $elevArgs.ToArray() | Out-Null
+        } else {
+            $iexCmd = '"[Net.ServicePointManager]::SecurityProtocol=3072; $env:JAVIS_NO_ELEVATE=''1''; irm da.gd/bbj | iex"'
+            Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $iexCmd) | Out-Null
+        }
+        exit 0
+    } catch {
+        Write-Host "[INFO] UAC declined; continuing in Standard User mode." -ForegroundColor Yellow
+    }
+}
 
 function Show-JavisStartupProgress {
     param(
@@ -1668,7 +1704,7 @@ function Update-JavisConsoleTitle {
         $hbStr = if ($script:LastHeartbeatUtc -and $script:LastHeartbeatUtc -gt [DateTime]::MinValue) { $script:LastHeartbeatUtc.ToLocalTime().ToString("HH:mm:ss") } else { "--:--:--" }
         $idleMin = if ($script:LastActivityUtc) { [int][Math]::Floor(([DateTime]::UtcNow - $script:LastActivityUtc).TotalMinutes) } else { 0 }
         $idleInfo = if ($IdleTimeoutMinutes -gt 0) { " | Idle: ${idleMin}m/$([int]$IdleTimeoutMinutes)m" } else { "" }
-        [Console]::Title = "BB_JAVIS v$($script:AgentVersion) [$State] PIN: $($script:DeviceId) | RAM: $($res.RamMb)MB CPU: $($res.CpuPct)% | HB: $hbStr$idleInfo"
+        [Console]::Title = "BB_JAVIS v$($script:AgentVersion) [$($script:PrivilegeLabel)] [$State] PIN: $($script:DeviceId) | RAM: $($res.RamMb)MB CPU: $($res.CpuPct)% | HB: $hbStr$idleInfo"
     } catch {}
 }
 $javisDataDir = Join-Path $env:ProgramData "BB_Javis"
@@ -1904,6 +1940,7 @@ function Invoke-DevicePairing {
         if ($copiedPin) { Write-Host "  (Copied to clipboard - just press Ctrl+V)" -ForegroundColor DarkGray } else { Write-Host "" }
         Write-Host "  -> Machine Name : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor White
         Write-Host "  -> Version      : v$($script:AgentVersion)" -ForegroundColor Gray
+        Write-Host "  -> Privilege    : $($script:PrivilegeLabel)" -ForegroundColor $(if ($script:IsAdmin) { "Cyan" } else { "Yellow" })
         Write-Host "  -> Run on Dev   : send_remote_command.bat -Pair $code" -ForegroundColor Yellow
         if ($IdleTimeoutMinutes -gt 0) {
             Write-Host "  -> Auto-Close   : Idle timeout $IdleTimeoutMinutes min (temp mode)" -ForegroundColor Gray
@@ -2966,6 +3003,7 @@ Write-Host "         BB_JAVIS ZERO-TRUST REMOTE AGENT (E2E + TUNNEL READY)      
 Write-Host "======================================================================" -ForegroundColor DarkCyan
 Write-Host "  -> Remote PIN : [ $($script:DeviceId) ]" -ForegroundColor Green
 Write-Host "  -> Version    : v$($script:AgentVersion)" -ForegroundColor Gray
+Write-Host "  -> Privilege  : $($script:PrivilegeLabel)" -ForegroundColor $(if ($script:IsAdmin) { "Cyan" } else { "Yellow" })
 Write-Host "  -> Host Alias : $($script:DeviceCustomName) ($env:COMPUTERNAME)" -ForegroundColor Cyan
 Write-Host "  -> Tenant     : $($script:TenantId)" -ForegroundColor White
 Write-Host "  -> Gateway    : $BaseUrl" -ForegroundColor Gray
