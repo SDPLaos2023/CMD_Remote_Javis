@@ -9,7 +9,7 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
-$script:AgentVersion = "2.7.2"
+$script:AgentVersion = "2.7.3"
 
 $script:PidLockFile = Join-Path $env:TEMP "bb_javis_agent.pid"
 if (-not $ConfigureDbProfile.IsPresent) {
@@ -55,6 +55,166 @@ function Show-JavisStartupProgress {
         if ($line.Length -gt 75) { $line = $line.Substring(0, 75) }
         [Console]::Write("`r" + $line.PadRight(76))
     } catch {}
+}
+
+function Ensure-JavisWin32Api {
+    if (-not ("BBJavisWin32" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class BBJavisWin32 {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll")]
+    public static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowTextLength(IntPtr hWnd);
+
+    public static IntPtr FindVisibleWindowByTitle(string needle, IntPtr excludeHwnd) {
+        IntPtr found = IntPtr.Zero;
+        if (string.IsNullOrEmpty(needle)) return found;
+        EnumWindows((hWnd, lParam) => {
+            if (hWnd == excludeHwnd) return true;
+            if (!IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len <= 0) return true;
+            StringBuilder sb = new StringBuilder(len + 1);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            if (sb.ToString().IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) {
+                found = hWnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+"@ -ErrorAction Stop
+    }
+}
+
+function Get-JavisHostWindowHandle {
+    param([IntPtr]$ExcludeHwnd = [IntPtr]::Zero)
+    Ensure-JavisWin32Api
+    $consoleHwnd = [BBJavisWin32]::GetConsoleWindow()
+    $isWt = -not [string]::IsNullOrWhiteSpace($env:WT_SESSION)
+    $consoleVisible = ($consoleHwnd -ne [IntPtr]::Zero) -and [BBJavisWin32]::IsWindowVisible($consoleHwnd)
+
+    # 1. Unique Window Title Match via Top-Level EnumWindows (works across WindowsTerminal, conhost, cmd, OpenConsole)
+    if ([Environment]::UserInteractive) {
+        $origRawTitle = $null
+        $origConTitle = $null
+        $tag = "BB_JAVIS_INIT_$PID"
+        try {
+            try { $origRawTitle = $Host.UI.RawUI.WindowTitle } catch {}
+            try { $origConTitle = [Console]::Title } catch {}
+            try { $Host.UI.RawUI.WindowTitle = $tag } catch {}
+            try { [Console]::Title = $tag } catch {}
+            Start-Sleep -Milliseconds 80
+            $titleHwnd = [BBJavisWin32]::FindVisibleWindowByTitle($tag, $ExcludeHwnd)
+            if ($titleHwnd -eq [IntPtr]::Zero) {
+                Start-Sleep -Milliseconds 70
+                $titleHwnd = [BBJavisWin32]::FindVisibleWindowByTitle($tag, $ExcludeHwnd)
+            }
+            if ($titleHwnd -ne [IntPtr]::Zero) {
+                return $titleHwnd
+            }
+        } catch {
+        } finally {
+            if ($null -ne $origRawTitle) { try { $Host.UI.RawUI.WindowTitle = $origRawTitle } catch {} }
+            elseif ($null -ne $origConTitle) { try { [Console]::Title = $origConTitle } catch {} }
+        }
+    }
+
+    # 2. Foreground WindowsTerminal check when WT_SESSION is present
+    if ($isWt) {
+        try {
+            $fgHwnd = [BBJavisWin32]::GetForegroundWindow()
+            if ($fgHwnd -ne [IntPtr]::Zero -and $fgHwnd -ne $ExcludeHwnd) {
+                [uint32]$fgPid = 0
+                [void][BBJavisWin32]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
+                if ($fgPid -gt 0) {
+                    $fgProc = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
+                    if ($fgProc -and $fgProc.ProcessName -eq "WindowsTerminal") {
+                        return $fgHwnd
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # 3. Parent process chain (powershell -> cmd -> OpenConsole -> WindowsTerminal)
+    try {
+        $curPid = $PID
+        for ($depth = 0; $depth -lt 10; $depth++) {
+            $parentId = 0
+            try {
+                $cimProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$curPid" -ErrorAction Stop
+                if ($cimProc -and $cimProc.ParentProcessId) { $parentId = [int]$cimProc.ParentProcessId }
+            } catch {
+                try {
+                    $wmiProc = Get-WmiObject -Class Win32_Process -Filter "ProcessId=$curPid" -ErrorAction SilentlyContinue
+                    if ($wmiProc -and $wmiProc.ParentProcessId) { $parentId = [int]$wmiProc.ParentProcessId }
+                } catch {}
+            }
+            if ($parentId -le 0 -or $parentId -eq $curPid) { break }
+            $curPid = $parentId
+            $pObj = Get-Process -Id $curPid -ErrorAction SilentlyContinue
+            if ($pObj -and $pObj.MainWindowHandle -ne [IntPtr]::Zero -and $pObj.MainWindowHandle -ne $ExcludeHwnd) {
+                if ($pObj.ProcessName -eq "WindowsTerminal" -or (-not $consoleVisible -and $pObj.ProcessName -ne "explorer")) {
+                    return $pObj.MainWindowHandle
+                }
+            }
+        }
+    } catch {}
+
+    # 4. Fallback WindowsTerminal process if running under WT or hidden ConPTY
+    if ($isWt -or -not $consoleVisible) {
+        try {
+            $wtProc = Get-Process -Name "WindowsTerminal" -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowHandle -ne $ExcludeHwnd } |
+                Select-Object -First 1
+            if ($wtProc) { return $wtProc.MainWindowHandle }
+        } catch {}
+    }
+
+    # 5. Classic console fallback: GA_ROOTOWNER (3) -> GA_ROOT (2) -> GetConsoleWindow()
+    if ($consoleHwnd -ne [IntPtr]::Zero) {
+        try {
+            $ownerHwnd = [BBJavisWin32]::GetAncestor($consoleHwnd, 3)
+            if ($ownerHwnd -ne [IntPtr]::Zero -and $ownerHwnd -ne $ExcludeHwnd) { return $ownerHwnd }
+            $rootHwnd = [BBJavisWin32]::GetAncestor($consoleHwnd, 2)
+            if ($rootHwnd -ne [IntPtr]::Zero -and $rootHwnd -ne $ExcludeHwnd) { return $rootHwnd }
+        } catch {}
+    }
+    return $consoleHwnd
+}
+
+$script:InitialHostHwnd = [IntPtr]::Zero
+if ([Environment]::UserInteractive -and -not $ConfigureDbProfile.IsPresent) {
+    try { $script:InitialHostHwnd = Get-JavisHostWindowHandle } catch {}
 }
 
 Show-JavisStartupProgress -Percent 10 -Step "Initializing BB_JAVIS v$($script:AgentVersion)..."
@@ -2155,92 +2315,6 @@ $script:TrayState = [hashtable]::Synchronized(@{
     AsyncResult     = $null
 })
 
-function Ensure-JavisWin32Api {
-    if (-not ("BBJavisWin32" -as [type])) {
-        Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class BBJavisWin32 {
-    [DllImport("kernel32.dll")]
-    public static extern IntPtr GetConsoleWindow();
-    [DllImport("kernel32.dll")]
-    public static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
-    [DllImport("user32.dll")]
-    public static extern bool IsIconic(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-}
-"@ -ErrorAction Stop
-    }
-}
-
-function Get-JavisHostWindowHandle {
-    Ensure-JavisWin32Api
-    $consoleHwnd = [BBJavisWin32]::GetConsoleWindow()
-    $isWt = -not [string]::IsNullOrWhiteSpace($env:WT_SESSION)
-    $consoleVisible = ($consoleHwnd -ne [IntPtr]::Zero) -and [BBJavisWin32]::IsWindowVisible($consoleHwnd)
-
-    if ($isWt -or -not $consoleVisible) {
-        if ($isWt) {
-            try {
-                $fgHwnd = [BBJavisWin32]::GetForegroundWindow()
-                if ($fgHwnd -ne [IntPtr]::Zero) {
-                    [uint32]$fgPid = 0
-                    [void][BBJavisWin32]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
-                    if ($fgPid -gt 0) {
-                        $fgProc = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
-                        if ($fgProc -and $fgProc.ProcessName -eq "WindowsTerminal") {
-                            return $fgHwnd
-                        }
-                    }
-                }
-            } catch {}
-        }
-
-        try {
-            $curPid = $PID
-            for ($depth = 0; $depth -lt 8; $depth++) {
-                $cimProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$curPid" -ErrorAction SilentlyContinue
-                if (-not $cimProc -or -not $cimProc.ParentProcessId -or $cimProc.ParentProcessId -eq $curPid) { break }
-                $curPid = [int]$cimProc.ParentProcessId
-                $pObj = Get-Process -Id $curPid -ErrorAction SilentlyContinue
-                if ($pObj -and $pObj.MainWindowHandle -ne [IntPtr]::Zero) {
-                    if ($pObj.ProcessName -eq "WindowsTerminal" -or -not $consoleVisible) {
-                        return $pObj.MainWindowHandle
-                    }
-                }
-            }
-        } catch {}
-
-        if ($isWt) {
-            try {
-                $wtProc = Get-Process -Name "WindowsTerminal" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } |
-                    Select-Object -First 1
-                if ($wtProc) { return $wtProc.MainWindowHandle }
-            } catch {}
-        }
-    }
-
-    if ($consoleHwnd -ne [IntPtr]::Zero) {
-        try {
-            $rootHwnd = [BBJavisWin32]::GetAncestor($consoleHwnd, 2)
-            if ($rootHwnd -ne [IntPtr]::Zero) { return $rootHwnd }
-        } catch {}
-    }
-    return $consoleHwnd
-}
-
 function Invoke-JavisTrimWorkingSet {
     try {
         [System.GC]::Collect()
@@ -2259,7 +2333,10 @@ function Start-JavisTrayController {
     try {
         if (-not [Environment]::UserInteractive) { return }
         Ensure-JavisWin32Api
-        $hwnd = Get-JavisHostWindowHandle
+        $hwnd = $script:InitialHostHwnd
+        if (-not $hwnd -or $hwnd -eq [IntPtr]::Zero -or -not [BBJavisWin32]::IsWindow($hwnd)) {
+            $hwnd = Get-JavisHostWindowHandle
+        }
         if ($hwnd -eq [IntPtr]::Zero) { return }
 
         $script:TrayState.HostHwnd = $hwnd
@@ -2306,7 +2383,7 @@ function Start-JavisTrayController {
                 $pin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "----" }
                 $ram = if ($null -ne $State.RamMb) { $State.RamMb.ToString() } else { "0" }
                 $cpu = if ($State.CpuPct) { $State.CpuPct.ToString() } else { "0.0" }
-                $ver = if ($State.Version) { $State.Version.ToString() } else { "2.7.2" }
+                $ver = if ($State.Version) { $State.Version.ToString() } else { "2.7.3" }
                 $priv = if ($State.Privilege) { $State.Privilege.ToString() } else { "USER" }
                 $hName = if ($State.HostName) { $State.HostName.ToString() } else { "" }
                 $tMode = if ($State.TransportMode) { $State.TransportMode.ToString() } else { "WebSocket + R2" }
@@ -2507,7 +2584,8 @@ function Start-JavisTrayController {
 
                 $hideConsoleAction = {
                     try {
-                        if ($Hwnd -ne [IntPtr]::Zero) {
+                        $formHwnd = if ($form -and $form.IsHandleCreated) { $form.Handle } else { [IntPtr]::Zero }
+                        if ($Hwnd -ne [IntPtr]::Zero -and $Hwnd -ne $formHwnd) {
                             [void][BBJavisWin32]::ShowWindow($Hwnd, 0)
                         }
                         $script:isConsoleHidden = $true
@@ -2517,7 +2595,8 @@ function Start-JavisTrayController {
 
                 $showConsoleAction = {
                     try {
-                        if ($Hwnd -ne [IntPtr]::Zero) {
+                        $formHwnd = if ($form -and $form.IsHandleCreated) { $form.Handle } else { [IntPtr]::Zero }
+                        if ($Hwnd -ne [IntPtr]::Zero -and $Hwnd -ne $formHwnd) {
                             [void][BBJavisWin32]::ShowWindow($Hwnd, 9)
                             [void][BBJavisWin32]::SetForegroundWindow($Hwnd)
                         }
