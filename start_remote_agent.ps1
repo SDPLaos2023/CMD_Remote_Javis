@@ -9,7 +9,7 @@ param (
 )
 
 $ErrorActionPreference = "Stop"
-$script:AgentVersion = "2.7.1"
+$script:AgentVersion = "2.7.2"
 
 $script:PidLockFile = Join-Path $env:TEMP "bb_javis_agent.pid"
 if (-not $ConfigureDbProfile.IsPresent) {
@@ -2146,6 +2146,8 @@ $script:TrayState = [hashtable]::Synchronized(@{
     LogLines        = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     LogVersion      = 0
     ShowCardOnReady = $false
+    ConsoleHidden   = $false
+    HostHwnd        = [IntPtr]::Zero
     StopRequested   = $false
     ExitRequested   = $false
     Runspace        = $null
@@ -2166,12 +2168,77 @@ public static class BBJavisWin32 {
     [DllImport("user32.dll")]
     public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 }
 "@ -ErrorAction Stop
     }
+}
+
+function Get-JavisHostWindowHandle {
+    Ensure-JavisWin32Api
+    $consoleHwnd = [BBJavisWin32]::GetConsoleWindow()
+    $isWt = -not [string]::IsNullOrWhiteSpace($env:WT_SESSION)
+    $consoleVisible = ($consoleHwnd -ne [IntPtr]::Zero) -and [BBJavisWin32]::IsWindowVisible($consoleHwnd)
+
+    if ($isWt -or -not $consoleVisible) {
+        if ($isWt) {
+            try {
+                $fgHwnd = [BBJavisWin32]::GetForegroundWindow()
+                if ($fgHwnd -ne [IntPtr]::Zero) {
+                    [uint32]$fgPid = 0
+                    [void][BBJavisWin32]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
+                    if ($fgPid -gt 0) {
+                        $fgProc = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
+                        if ($fgProc -and $fgProc.ProcessName -eq "WindowsTerminal") {
+                            return $fgHwnd
+                        }
+                    }
+                }
+            } catch {}
+        }
+
+        try {
+            $curPid = $PID
+            for ($depth = 0; $depth -lt 8; $depth++) {
+                $cimProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$curPid" -ErrorAction SilentlyContinue
+                if (-not $cimProc -or -not $cimProc.ParentProcessId -or $cimProc.ParentProcessId -eq $curPid) { break }
+                $curPid = [int]$cimProc.ParentProcessId
+                $pObj = Get-Process -Id $curPid -ErrorAction SilentlyContinue
+                if ($pObj -and $pObj.MainWindowHandle -ne [IntPtr]::Zero) {
+                    if ($pObj.ProcessName -eq "WindowsTerminal" -or -not $consoleVisible) {
+                        return $pObj.MainWindowHandle
+                    }
+                }
+            }
+        } catch {}
+
+        if ($isWt) {
+            try {
+                $wtProc = Get-Process -Name "WindowsTerminal" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } |
+                    Select-Object -First 1
+                if ($wtProc) { return $wtProc.MainWindowHandle }
+            } catch {}
+        }
+    }
+
+    if ($consoleHwnd -ne [IntPtr]::Zero) {
+        try {
+            $rootHwnd = [BBJavisWin32]::GetAncestor($consoleHwnd, 2)
+            if ($rootHwnd -ne [IntPtr]::Zero) { return $rootHwnd }
+        } catch {}
+    }
+    return $consoleHwnd
 }
 
 function Invoke-JavisTrimWorkingSet {
@@ -2192,9 +2259,11 @@ function Start-JavisTrayController {
     try {
         if (-not [Environment]::UserInteractive) { return }
         Ensure-JavisWin32Api
-        $hwnd = [BBJavisWin32]::GetConsoleWindow()
+        $hwnd = Get-JavisHostWindowHandle
         if ($hwnd -eq [IntPtr]::Zero) { return }
 
+        $script:TrayState.HostHwnd = $hwnd
+        $script:TrayState.ConsoleHidden = $false
         $script:TrayState.DeviceId = $script:DeviceId
         $script:TrayState.StopRequested = $false
         $script:TrayState.ExitRequested = $false
@@ -2237,7 +2306,7 @@ function Start-JavisTrayController {
                 $pin = if ($State.DeviceId) { $State.DeviceId.ToString() } else { "----" }
                 $ram = if ($null -ne $State.RamMb) { $State.RamMb.ToString() } else { "0" }
                 $cpu = if ($State.CpuPct) { $State.CpuPct.ToString() } else { "0.0" }
-                $ver = if ($State.Version) { $State.Version.ToString() } else { "2.7.0" }
+                $ver = if ($State.Version) { $State.Version.ToString() } else { "2.7.2" }
                 $priv = if ($State.Privilege) { $State.Privilege.ToString() } else { "USER" }
                 $hName = if ($State.HostName) { $State.HostName.ToString() } else { "" }
                 $tMode = if ($State.TransportMode) { $State.TransportMode.ToString() } else { "WebSocket + R2" }
@@ -2438,18 +2507,28 @@ function Start-JavisTrayController {
 
                 $hideConsoleAction = {
                     try {
-                        [void][BBJavisWin32]::ShowWindow($Hwnd, 0)
+                        if ($Hwnd -ne [IntPtr]::Zero) {
+                            [void][BBJavisWin32]::ShowWindow($Hwnd, 0)
+                        }
                         $script:isConsoleHidden = $true
+                        $State.ConsoleHidden = $true
+                    } catch {}
+                }
+
+                $showConsoleAction = {
+                    try {
+                        if ($Hwnd -ne [IntPtr]::Zero) {
+                            [void][BBJavisWin32]::ShowWindow($Hwnd, 9)
+                            [void][BBJavisWin32]::SetForegroundWindow($Hwnd)
+                        }
+                        $script:isConsoleHidden = $false
+                        $State.ConsoleHidden = $false
                     } catch {}
                 }
 
                 $toggleConsoleAction = {
                     if ($script:isConsoleHidden) {
-                        try {
-                            [void][BBJavisWin32]::ShowWindow($Hwnd, 9)
-                            [void][BBJavisWin32]::SetForegroundWindow($Hwnd)
-                            $script:isConsoleHidden = $false
-                        } catch {}
+                        & $showConsoleAction
                     } else {
                         & $hideConsoleAction
                     }
@@ -2475,6 +2554,7 @@ function Start-JavisTrayController {
                 $exitAgentAction = {
                     $State.ExitRequested = $true
                     $State.StopRequested = $true
+                    if ($script:isConsoleHidden) { & $showConsoleAction }
                     try { if ($timer) { $timer.Stop() } } catch {}
                     try { $notifyIcon.Visible = $false } catch {}
                     try { if ($form) { $form.Close() } } catch {}
@@ -2495,15 +2575,13 @@ function Start-JavisTrayController {
                     param($s, $e)
                     if (-not $State.StopRequested) {
                         $e.Cancel = $true
-                        try { $form.Hide() } catch {}
-                        try { $notifyIcon.Visible = $true } catch {}
+                        & $minimizeToTrayAction
                     }
                 })
                 $form.add_Resize({
                     if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
                         $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
-                        try { $form.Hide() } catch {}
-                        try { $notifyIcon.Visible = $true } catch {}
+                        & $minimizeToTrayAction
                     }
                 })
 
@@ -2582,6 +2660,11 @@ function Start-JavisTrayController {
                 [System.Windows.Forms.Application]::Run()
             } catch {
             } finally {
+                if ($script:isConsoleHidden -and $Hwnd -ne [IntPtr]::Zero) {
+                    try { [void][BBJavisWin32]::ShowWindow($Hwnd, 9) } catch {}
+                    $script:isConsoleHidden = $false
+                    $State.ConsoleHidden = $false
+                }
                 if ($timer) { try { $timer.Stop(); $timer.Dispose() } catch {} }
                 if ($form) { try { $form.Close(); $form.Dispose() } catch {} }
                 if ($notifyIcon) { try { $notifyIcon.Visible = $false; $notifyIcon.Dispose() } catch {} }
@@ -2622,6 +2705,10 @@ function Stop-JavisTrayController {
         $script:TrayState.AsyncResult = $null
         $script:TrayState.PowerShell = $null
         $script:TrayState.Runspace = $null
+        if ($script:TrayState.ConsoleHidden -and $script:TrayState.HostHwnd -and $script:TrayState.HostHwnd -ne [IntPtr]::Zero) {
+            try { [void][BBJavisWin32]::ShowWindow($script:TrayState.HostHwnd, 9) } catch {}
+            $script:TrayState.ConsoleHidden = $false
+        }
     } catch {}
 }
 
